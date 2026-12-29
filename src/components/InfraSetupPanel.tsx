@@ -71,20 +71,23 @@ function CopyBlock({ title, code }: { title: string; code: string }) {
   };
 
   return (
-    <div className="border border-slate-800 bg-slate-950/70 rounded-lg overflow-hidden">
-      <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2">
+    <details className="border border-slate-800 bg-slate-950/70 rounded-lg overflow-hidden group">
+      <summary className="px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer list-none">
         <span className="text-xs font-medium text-slate-200">{title}</span>
         <button
           type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs text-slate-300 hover:text-emerald-400 border border-slate-800 rounded transition-colors cursor-pointer"
+          onClick={(e) => {
+            e.preventDefault();
+            void handleCopy();
+          }}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs text-slate-300 hover:text-emerald-400 border border-slate-800 rounded transition-colors cursor-pointer shrink-0"
         >
           {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
           <span>{copied ? 'Đã chép' : 'Copy'}</span>
         </button>
-      </div>
-      <pre className="p-4 text-xs font-mono text-slate-300 overflow-x-auto leading-relaxed">{code}</pre>
-    </div>
+      </summary>
+      <pre className="p-3.5 border-t border-slate-800 text-xs font-mono text-slate-300 overflow-x-auto leading-relaxed">{code}</pre>
+    </details>
   );
 }
 
@@ -148,22 +151,22 @@ export function InfraSetupPanel({ overview, onSaveConfig }: InfraSetupPanelProps
   ];
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-5 sm:space-y-8">
       {/* Runtime Filter Tuning */}
-      <section className="border border-slate-800/80 bg-slate-900/60 rounded-lg p-5 sm:p-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4 mb-5">
+      <section className="border border-slate-800/80 bg-slate-900/60 rounded-lg p-4 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3.5 mb-4">
           <div>
-            <h2 className="text-base font-semibold text-slate-100">Tinh chỉnh ngưỡng lọc & Quota Helius Free</h2>
+            <h2 className="text-sm sm:text-base font-semibold text-slate-100">Tinh chỉnh bộ lọc & Quota</h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Thay đổi có hiệu lực ngay cho các vòng quét tiếp theo trên server (giá trị mặc định được lấy từ Env trên Render).
+              Áp dụng ngay cho các vòng quét tiếp theo trên server.
             </p>
           </div>
           {savedMsg && <span className="text-xs text-emerald-400">{savedMsg}</span>}
           {errorMsg && <span className="text-xs text-rose-400">{errorMsg}</span>}
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-5">
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-4">
+        <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-5">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4">
             {(
               [
                 ['dailyCreditBudget', 'Budget Helius/ngày', 1000],
@@ -182,62 +185,62 @@ export function InfraSetupPanel({ overview, onSaveConfig }: InfraSetupPanelProps
               ] as const
             ).map(([key, label, step]) => (
               <label key={key} className="block">
-                <span className="text-xs text-slate-400 block mb-1.5">{label}</span>
+                <span className="text-[11px] sm:text-xs text-slate-400 block mb-1 truncate">{label}</span>
                 <input
                   type="number"
                   step={step}
                   value={Number(form[key])}
                   onChange={(e) => updateNum(key, e.target.value)}
-                  className="w-full px-3 py-2 text-xs font-mono bg-slate-950 border border-slate-800 rounded-md text-slate-100 focus:outline-none focus:border-emerald-500 tabular-nums"
+                  className="w-full px-3 py-2 text-base sm:text-xs font-mono bg-slate-950 border border-slate-800 rounded-md text-slate-100 focus:outline-none focus:border-emerald-500 tabular-nums"
                 />
               </label>
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-6 pt-2 text-xs text-slate-300">
-            <label className="inline-flex items-center gap-2 cursor-pointer">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap items-center gap-3 sm:gap-5 pt-1 text-xs text-slate-300">
+            <label className="min-h-[36px] inline-flex items-center gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={form.requireKnownQuote}
                 onChange={(e) => setForm((p) => ({ ...p, requireKnownQuote: e.target.checked }))}
-                className="accent-emerald-500"
+                className="w-4 h-4 accent-emerald-500"
               />
               <span>Chỉ nhận quote SOL/USDC/USDT</span>
             </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer">
+            <label className="min-h-[36px] inline-flex items-center gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={form.requireNoFreeze}
                 onChange={(e) => setForm((p) => ({ ...p, requireNoFreeze: e.target.checked }))}
-                className="accent-emerald-500"
+                className="w-4 h-4 accent-emerald-500"
               />
-              <span>Bắt buộc đã thu hồi Freeze Authority</span>
+              <span>Đã thu hồi Freeze Authority</span>
             </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer">
+            <label className="min-h-[36px] inline-flex items-center gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={form.requireNoMint}
                 onChange={(e) => setForm((p) => ({ ...p, requireNoMint: e.target.checked }))}
-                className="accent-emerald-500"
+                className="w-4 h-4 accent-emerald-500"
               />
-              <span>Bắt buộc đã thu hồi Mint Authority</span>
+              <span>Đã thu hồi Mint Authority</span>
             </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer">
+            <label className="min-h-[36px] inline-flex items-center gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={form.traceOwner}
                 onChange={(e) => setForm((p) => ({ ...p, traceOwner: e.target.checked }))}
-                className="accent-emerald-500"
+                className="w-4 h-4 accent-emerald-500"
               />
-              <span>Truy vết ví chủ khi đạt SIGNAL (10 credits)</span>
+              <span>Truy vết ví chủ khi đạt SIGNAL</span>
             </label>
           </div>
 
-          <div className="flex justify-end pt-2">
+          <div className="flex justify-end pt-1">
             <button
               type="submit"
               disabled={saving}
-              className="px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer"
+              className="w-full sm:w-auto min-h-[44px] px-5 py-2.5 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer"
             >
               {saving ? 'Đang lưu...' : 'Lưu bộ lọc'}
             </button>

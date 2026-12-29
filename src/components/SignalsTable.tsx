@@ -32,6 +32,7 @@ export function SignalsTable({
 }: SignalsTableProps) {
   const [filter, setFilter] = useState<StatusFilter>('ALL');
   const [query, setQuery] = useState('');
+  const [showAllFeed, setShowAllFeed] = useState(false);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -57,22 +58,24 @@ export function SignalsTable({
     });
   }, [recentEvaluations, query]);
 
+  const mobileFeedSlice = showAllFeed ? discoverItems : discoverItems.slice(0, 8);
+
   return (
-    <div className="space-y-8">
-      {/* Signals Table Section */}
+    <div className="space-y-5 md:space-y-8">
+      {/* Signals & Recent Evaluations Section */}
       <section className="border border-slate-800/80 bg-slate-900/60 rounded-lg overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-800/80 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <h2 className="text-base font-semibold text-slate-100">Tín hiệu tường xả Meteora</h2>
+        <div className="p-3.5 sm:p-5 border-b border-slate-800/80 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-sm sm:text-base font-semibold text-slate-100">Tín hiệu tường xả</h2>
             <span className="text-xs text-slate-400 font-mono tabular-nums">
               {filter === 'RECENT'
-                ? `${filteredRecent.length} / ${recentEvaluations.length} CA vừa quét`
+                ? `${filteredRecent.length} / ${recentEvaluations.length} CA`
                 : `${filtered.length} / ${signals.length} kèo`}
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg overflow-x-auto">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg overflow-x-auto no-scrollbar">
               {(
                 [
                   ['ALL', 'Tất cả'],
@@ -86,7 +89,7 @@ export function SignalsTable({
                   key={key}
                   type="button"
                   onClick={() => setFilter(key)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     filter === key
                       ? 'bg-slate-800 text-slate-50'
                       : 'text-slate-400 hover:text-slate-200'
@@ -97,14 +100,14 @@ export function SignalsTable({
               ))}
             </div>
 
-            <div className="relative">
+            <div className="relative w-full sm:w-52">
               <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Lọc symbol hoặc CA..."
-                className="pl-9 pr-3 py-2 text-xs bg-slate-950 border border-slate-800 rounded-lg text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 w-52"
+                className="w-full pl-9 pr-3 py-2 text-base sm:text-xs bg-slate-950 border border-slate-800 rounded-lg text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
               />
             </div>
           </div>
@@ -112,56 +115,321 @@ export function SignalsTable({
 
         {filter === 'RECENT' ? (
           filteredRecent.length === 0 ? (
-            <div className="p-10 text-center">
+            <div className="p-6 sm:p-10 text-center">
               <p className="text-sm text-slate-300 font-medium">
                 {recentEvaluations.length === 0
                   ? 'Chưa có lịch sử quét trong RAM phiên này'
                   : 'Không có CA vừa quét nào khớp từ khóa'}
               </p>
               <p className="text-xs text-slate-400 mt-1.5 max-w-lg mx-auto">
-                Danh sách này lưu tối đa 30 token hệ thống vừa kiểm tra trong RAM (không tốn bộ nhớ Supabase) để bạn xem lý do bị SKIP hoặc đạt ngưỡng.
+                Lưu tối đa 30 token vừa kiểm tra trong RAM để anh xem lý do bị SKIP hoặc đạt ngưỡng.
               </p>
               {heliusReady && (
                 <button
                   type="button"
                   disabled={scanning}
                   onClick={onTriggerScan}
-                  className="mt-4 px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer"
+                  className="mt-4 min-h-[42px] px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer"
                 >
-                  {scanning ? 'Đang quét thị trường...' : 'Chạy vòng quét ngay'}
+                  {scanning ? 'Đang quét...' : 'Chạy vòng quét ngay'}
                 </button>
               )}
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <>
+              {/* Mobile Recent Cards */}
+              <div className="md:hidden divide-y divide-slate-800/70">
+                {filteredRecent.map((item) => {
+                  const meta = statusMeta(item.status);
+                  const detail = item.fails?.length
+                    ? item.fails.join('; ')
+                    : item.reason || (item.status === 'SKIP' ? 'Không đạt điều kiện' : 'Đạt ngưỡng lọc');
+                  return (
+                    <div key={item.mint} className="p-3.5 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-semibold text-slate-100 truncate">
+                              ${item.symbol}
+                            </span>
+                            <span className={`text-xs font-mono font-medium ${meta.textClass}`}>
+                              {meta.label}
+                            </span>
+                          </div>
+                          <div className="text-xs font-mono text-slate-400 mt-0.5">
+                            {shortAddr(item.mint)}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono tabular-nums shrink-0">
+                          <div className="text-xs font-semibold text-slate-100">
+                            Điểm {item.score}
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            {fmtRelativeTime(item.at)}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono text-slate-300 tabular-nums">
+                        <span>
+                          Gap {item.gapPct != null ? `+${item.gapPct.toFixed(0)}%` : '—'}
+                        </span>
+                        <span className="text-slate-600">·</span>
+                        <span>
+                          Tường {item.wallPct != null ? `${item.wallPct.toFixed(1)}%` : '—'}
+                        </span>
+                        <span className="text-slate-600">·</span>
+                        <span>
+                          {item.mc != null ? fmtUsd(item.mc) : '—'} / {item.liqUsd != null ? fmtUsd(item.liqUsd) : '—'}
+                        </span>
+                      </div>
+
+                      <p className="text-xs text-slate-300 leading-relaxed">{detail}</p>
+
+                      <div className="flex items-center justify-between pt-1">
+                        <a
+                          href={debotUrl(item.mint)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="min-h-[36px] inline-flex items-center gap-1.5 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                        >
+                          <span>Mở debot.ai</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => onInspectMint(item.mint)}
+                          className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-emerald-300 border border-emerald-500/40 rounded-md hover:border-emerald-400 cursor-pointer"
+                        >
+                          Phân tích CA
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Recent Table */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-800/80 text-xs text-slate-400">
+                      <th className="py-3 px-4 font-medium">Token</th>
+                      <th className="py-3 px-3 font-medium">Kết quả</th>
+                      <th className="py-3 px-3 font-medium text-right">Điểm</th>
+                      <th className="py-3 px-3 font-medium text-right">Gap / Tường</th>
+                      <th className="py-3 px-3 font-medium text-right">MC / LP</th>
+                      <th className="py-3 px-3 font-medium">Lý do / Điều kiện chưa đạt</th>
+                      <th className="py-3 px-3 font-medium text-right">Quét lúc</th>
+                      <th className="py-3 px-4 font-medium text-right">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 text-xs">
+                    {filteredRecent.map((item) => {
+                      const meta = statusMeta(item.status);
+                      const detail = item.fails?.length
+                        ? item.fails.join('; ')
+                        : item.reason || (item.status === 'SKIP' ? 'Không đạt điều kiện' : 'Đạt ngưỡng lọc');
+                      return (
+                        <tr key={item.mint} className="hover:bg-slate-800/40 transition-colors">
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-slate-100">${item.symbol}</div>
+                            <div className="font-mono text-slate-400 mt-0.5">{shortAddr(item.mint)}</div>
+                            <a
+                              href={debotUrl(item.mint)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-1"
+                            >
+                              <span>Mở debot.ai</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <span className={`font-mono font-medium ${meta.textClass}`}>{meta.label}</span>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-100 tabular-nums">
+                            {item.score}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
+                            {item.gapPct != null ? `+${item.gapPct.toFixed(0)}%` : '—'}
+                            <span className="text-slate-600 mx-1">/</span>
+                            {item.wallPct != null ? `${item.wallPct.toFixed(1)}%` : '—'}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
+                            {item.mc != null || item.liqUsd != null
+                              ? `${fmtUsd(item.mc ?? 0)} / ${fmtUsd(item.liqUsd ?? 0)}`
+                              : '—'}
+                          </td>
+                          <td className="py-3 px-3 text-slate-300 max-w-xs">{detail}</td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-400 tabular-nums whitespace-nowrap">
+                            {fmtRelativeTime(item.at)}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => onInspectMint(item.mint)}
+                              className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                            >
+                              Phân tích CA
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )
+        ) : filtered.length === 0 ? (
+          <div className="p-6 sm:p-10 text-center">
+            <p className="text-sm text-slate-300 font-medium">
+              {signals.length === 0
+                ? 'Chưa có kèo nào đạt ngưỡng trong phiên hiện tại'
+                : 'Không có tín hiệu khớp với bộ lọc hiện tại'}
+            </p>
+            <p className="text-xs text-slate-400 mt-1.5 max-w-lg mx-auto">
+              {heliusReady
+                ? 'Bấm tab Vừa quét ở trên để xem bot vừa lọc những CA nào, hoặc bấm Kiểm tra ở thanh dưới để dán CA từ DeBot.'
+                : 'Chưa cấu hình HELIUS_RPC_URL trên server. Bạn vẫn có thể xem feed GeckoTerminal bên dưới.'}
+            </p>
+            {heliusReady && (
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={scanning}
+                  onClick={onTriggerScan}
+                  className="min-h-[40px] px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer"
+                >
+                  {scanning ? 'Đang quét...' : 'Chạy vòng quét ngay'}
+                </button>
+                {recentEvaluations.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setFilter('RECENT')}
+                    className="min-h-[40px] px-4 py-2 text-xs font-medium border border-slate-700 hover:border-slate-500 text-slate-200 rounded-md transition-colors cursor-pointer"
+                  >
+                    Xem {recentEvaluations.length} CA vừa quét
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* Mobile Signals Cards */}
+            <div className="md:hidden divide-y divide-slate-800/70">
+              {filtered.map((s) => {
+                const meta = statusMeta(s.status);
+                return (
+                  <div
+                    key={s.mint}
+                    onClick={() => onSelectSignal(s)}
+                    className="p-3.5 space-y-2.5 active:bg-slate-800/40 cursor-pointer"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-semibold text-slate-100 truncate">
+                            ${s.symbol}
+                          </span>
+                          <span className={`text-xs font-mono font-medium ${meta.textClass}`}>
+                            {meta.label}
+                          </span>
+                        </div>
+                        <div className="text-xs font-mono text-slate-400 mt-0.5">
+                          {shortAddr(s.mint)}
+                        </div>
+                      </div>
+                      <div className="text-right font-mono tabular-nums shrink-0">
+                        <div className="text-sm font-semibold text-emerald-300">
+                          {s.wall?.gapPct != null ? `+${s.wall.gapPct.toFixed(0)}%` : '—'}
+                        </div>
+                        <div className="text-[11px] text-slate-400">Điểm {s.score}</div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono text-slate-300 tabular-nums">
+                      <span>Tường {s.wall?.wallPct != null ? `${s.wall.wallPct.toFixed(1)}%` : '—'}</span>
+                      <span className="text-slate-600">·</span>
+                      {s.plan ? (
+                        <span>
+                          TP <span className="text-emerald-400">+{s.plan.tpPct?.toFixed(0)}%</span> / SL{' '}
+                          <span className="text-rose-400">-{s.plan.slPct}%</span> ({s.plan.rr}x)
+                        </span>
+                      ) : (
+                        <span>Chưa có plan</span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between text-xs font-mono text-slate-400 tabular-nums">
+                      <span>
+                        {fmtUsd(s.market?.mc)} / {fmtUsd(s.market?.liqUsd)}
+                      </span>
+                      <span>{fmtRelativeTime(s.updatedAt || s.at)}</span>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-0.5">
+                      <a
+                        href={debotUrl(s.mint)}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="min-h-[36px] inline-flex items-center gap-1.5 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                      >
+                        <span>Mở debot.ai</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectSignal(s);
+                        }}
+                        className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-emerald-300 border border-emerald-500/40 rounded-md cursor-pointer"
+                      >
+                        Xem tường
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop Signals Table */}
+            <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-800/80 text-xs text-slate-400">
                     <th className="py-3 px-4 font-medium">Token</th>
-                    <th className="py-3 px-3 font-medium">Kết quả</th>
+                    <th className="py-3 px-3 font-medium">Trạng thái</th>
                     <th className="py-3 px-3 font-medium text-right">Điểm</th>
-                    <th className="py-3 px-3 font-medium text-right">Gap / Tường</th>
+                    <th className="py-3 px-3 font-medium text-right">Gap mép</th>
+                    <th className="py-3 px-3 font-medium text-right">Tường (% Sup)</th>
+                    <th className="py-3 px-3 font-medium text-right">TP / SL (RR)</th>
                     <th className="py-3 px-3 font-medium text-right">MC / LP</th>
-                    <th className="py-3 px-3 font-medium">Lý do / Điều kiện chưa đạt</th>
-                    <th className="py-3 px-3 font-medium text-right">Quét lúc</th>
+                    <th className="py-3 px-3 font-medium text-right">Cập nhật</th>
                     <th className="py-3 px-4 font-medium text-right">Thao tác</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60 text-xs">
-                  {filteredRecent.map((item) => {
-                    const meta = statusMeta(item.status);
-                    const detail = item.fails?.length
-                      ? item.fails.join('; ')
-                      : item.reason || (item.status === 'SKIP' ? 'Không đạt điều kiện' : 'Đạt ngưỡng lọc');
+                  {filtered.map((s) => {
+                    const meta = statusMeta(s.status);
                     return (
-                      <tr key={item.mint} className="hover:bg-slate-800/40 transition-colors">
+                      <tr
+                        key={s.mint}
+                        onClick={() => onSelectSignal(s)}
+                        className="hover:bg-slate-800/40 transition-colors cursor-pointer"
+                      >
                         <td className="py-3 px-4">
-                          <div className="font-semibold text-slate-100">${item.symbol}</div>
-                          <div className="font-mono text-slate-400 mt-0.5">{shortAddr(item.mint)}</div>
+                          <div className="font-semibold text-slate-100">${s.symbol}</div>
+                          <div className="font-mono text-slate-400 mt-0.5">{shortAddr(s.mint)}</div>
                           <a
-                            href={debotUrl(item.mint)}
+                            href={debotUrl(s.mint)}
                             target="_blank"
                             rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
                             className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-1"
                           >
                             <span>Mở debot.ai</span>
@@ -172,29 +440,47 @@ export function SignalsTable({
                           <span className={`font-mono font-medium ${meta.textClass}`}>{meta.label}</span>
                         </td>
                         <td className="py-3 px-3 text-right font-mono text-slate-100 tabular-nums">
-                          {item.score}
+                          {s.score}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-emerald-300 tabular-nums">
+                          {s.wall?.gapPct != null ? `+${s.wall.gapPct.toFixed(0)}%` : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-slate-200 tabular-nums">
+                          {s.wall?.wallPct != null ? `${s.wall.wallPct.toFixed(1)}%` : '—'}
+                          {s.wall?.wallValueQuote != null && (
+                            <span className="text-slate-400 ml-1">
+                              ({s.wall.wallValueQuote.toFixed(1)} {s.wall.quoteSymbol || ''})
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          {s.plan ? (
+                            <span>
+                              <span className="text-emerald-400">+{s.plan.tpPct?.toFixed(0)}%</span>
+                              <span className="text-slate-600 mx-1">/</span>
+                              <span className="text-rose-400">-{s.plan.slPct}%</span>
+                              <span className="text-amber-300 ml-1.5">({s.plan.rr}x)</span>
+                            </span>
+                          ) : (
+                            '—'
+                          )}
                         </td>
                         <td className="py-3 px-3 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
-                          {item.gapPct != null ? `+${item.gapPct.toFixed(0)}%` : '—'}
-                          <span className="text-slate-600 mx-1">/</span>
-                          {item.wallPct != null ? `${item.wallPct.toFixed(1)}%` : '—'}
+                          {fmtUsd(s.market?.mc)} / {fmtUsd(s.market?.liqUsd)}
                         </td>
-                        <td className="py-3 px-3 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
-                          {item.mc != null || item.liqUsd != null
-                            ? `${fmtUsd(item.mc ?? 0)} / ${fmtUsd(item.liqUsd ?? 0)}`
-                            : '—'}
-                        </td>
-                        <td className="py-3 px-3 text-slate-300 max-w-xs">{detail}</td>
                         <td className="py-3 px-3 text-right font-mono text-slate-400 tabular-nums whitespace-nowrap">
-                          {fmtRelativeTime(item.at)}
+                          {fmtRelativeTime(s.updatedAt || s.at)}
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <button
                             type="button"
-                            onClick={() => onInspectMint(item.mint)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectSignal(s);
+                            }}
                             className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
                           >
-                            Phân tích CA
+                            Xem tường
                           </button>
                         </td>
                       </tr>
@@ -203,233 +489,200 @@ export function SignalsTable({
                 </tbody>
               </table>
             </div>
-          )
-        ) : filtered.length === 0 ? (
-          <div className="p-10 text-center">
-            <p className="text-sm text-slate-300 font-medium">
-              {signals.length === 0
-                ? 'Chưa có kèo nào đạt ngưỡng trong phiên hiện tại'
-                : 'Không có tín hiệu khớp với bộ lọc hiện tại'}
-            </p>
-            <p className="text-xs text-slate-400 mt-1.5 max-w-lg mx-auto">
-              {heliusReady
-                ? 'Hệ thống đang tự động quét GeckoTerminal và đọc bin Meteora DLMM theo chu kỳ. Bạn có thể bấm quét ngay, xem tab Vừa quét hoặc chọn một token bên dưới để kiểm tra sâu.'
-                : 'Chưa cấu hình HELIUS_RPC_URL trên server. Bạn vẫn có thể xem feed GeckoTerminal bên dưới và nạp Helius RPC khi deploy Render để đọc bin on-chain.'}
-            </p>
-            {heliusReady && (
-              <button
-                type="button"
-                disabled={scanning}
-                onClick={onTriggerScan}
-                className="mt-4 px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer"
-              >
-                {scanning ? 'Đang quét thị trường...' : 'Chạy vòng quét ngay'}
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-800/80 text-xs text-slate-400">
-                  <th className="py-3 px-4 font-medium">Token</th>
-                  <th className="py-3 px-3 font-medium">Trạng thái</th>
-                  <th className="py-3 px-3 font-medium text-right">Điểm</th>
-                  <th className="py-3 px-3 font-medium text-right">Gap mép</th>
-                  <th className="py-3 px-3 font-medium text-right">Tường (% Sup)</th>
-                  <th className="py-3 px-3 font-medium text-right">TP / SL (RR)</th>
-                  <th className="py-3 px-3 font-medium text-right">MC / LP</th>
-                  <th className="py-3 px-3 font-medium text-right">Cập nhật</th>
-                  <th className="py-3 px-4 font-medium text-right">Thao tác</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60 text-xs">
-                {filtered.map((s) => {
-                  const meta = statusMeta(s.status);
-                  return (
-                    <tr
-                      key={s.mint}
-                      onClick={() => onSelectSignal(s)}
-                      className="hover:bg-slate-800/40 transition-colors cursor-pointer"
-                    >
-                      <td className="py-3 px-4">
-                        <div className="font-semibold text-slate-100">${s.symbol}</div>
-                        <div className="font-mono text-slate-400 mt-0.5">{shortAddr(s.mint)}</div>
-                        <a
-                          href={debotUrl(s.mint)}
-                          target="_blank"
-                          rel="noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-1"
-                        >
-                          <span>Mở debot.ai</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
-                        <span className={`font-mono font-medium ${meta.textClass}`}>{meta.label}</span>
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono text-slate-100 tabular-nums">
-                        {s.score}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono text-emerald-300 tabular-nums">
-                        {s.wall?.gapPct != null ? `+${s.wall.gapPct.toFixed(0)}%` : '—'}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono text-slate-200 tabular-nums">
-                        {s.wall?.wallPct != null ? `${s.wall.wallPct.toFixed(1)}%` : '—'}
-                        {s.wall?.wallValueQuote != null && (
-                          <span className="text-slate-400 ml-1">
-                            ({s.wall.wallValueQuote.toFixed(1)} {s.wall.quoteSymbol || ''})
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                        {s.plan ? (
-                          <span>
-                            <span className="text-emerald-400">+{s.plan.tpPct?.toFixed(0)}%</span>
-                            <span className="text-slate-600 mx-1">/</span>
-                            <span className="text-rose-400">-{s.plan.slPct}%</span>
-                            <span className="text-amber-300 ml-1.5">({s.plan.rr}x)</span>
-                          </span>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
-                        {fmtUsd(s.market?.mc)} / {fmtUsd(s.market?.liqUsd)}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono text-slate-400 tabular-nums whitespace-nowrap">
-                        {fmtRelativeTime(s.updatedAt || s.at)}
-                      </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSelectSignal(s);
-                          }}
-                          className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
-                        >
-                          Xem tường
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          </>
         )}
       </section>
 
       {/* Live GeckoTerminal Feed Discovery */}
       <section className="border border-slate-800/80 bg-slate-900/60 rounded-lg overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-base font-semibold text-slate-100">
-              Nguồn phát hiện Solana trực tiếp (GeckoTerminal Free)
+        <div className="p-3.5 sm:p-5 border-b border-slate-800/80 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-sm sm:text-base font-semibold text-slate-100">
+              Nguồn Solana trực tiếp
             </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Tổng hợp pool Meteora DLMM trực tiếp cùng new_pools và trending_pools trên Solana. Ưu tiên pool DLMM để kiểm tra tường xả on-chain.
+            <p className="text-xs text-slate-400 mt-0.5 truncate sm:whitespace-normal">
+              Tổng hợp Meteora DLMM, new_pools và trending_pools trên Solana.
             </p>
           </div>
           <button
             type="button"
             disabled={discoverLoading}
             onClick={onRefreshDiscover}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium border border-slate-700 hover:border-slate-500 text-slate-200 rounded-md transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-700 hover:border-slate-500 text-slate-200 rounded-md transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${discoverLoading ? 'animate-spin' : ''}`} />
-            <span>{discoverLoading ? 'Đang tải...' : 'Làm mới Feed'}</span>
+            <span>{discoverLoading ? 'Đang tải...' : 'Làm mới'}</span>
           </button>
         </div>
 
         {discoverLoading && discoverItems.length === 0 ? (
-          <div className="p-6 space-y-3">
+          <div className="p-4 sm:p-6 space-y-3">
             {[1, 2, 3, 4].map((row) => (
-              <div key={row} className="h-9 bg-slate-800/50 rounded animate-pulse" />
+              <div key={row} className="h-12 bg-slate-800/50 rounded animate-pulse" />
             ))}
           </div>
         ) : discoverItems.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-400">
-            Không lấy được danh sách pool từ GeckoTerminal lúc này. Bấm Làm mới Feed để thử lại.
+            Không lấy được danh sách pool từ GeckoTerminal lúc này. Bấm Làm mới để thử lại.
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-800/80 text-xs text-slate-400">
-                  <th className="py-2.5 px-4 font-medium">Token</th>
-                  <th className="py-2.5 px-3 font-medium">DEX</th>
-                  <th className="py-2.5 px-3 font-medium text-right">MC</th>
-                  <th className="py-2.5 px-3 font-medium text-right">LP</th>
-                  <th className="py-2.5 px-3 font-medium text-right">Vol 1h</th>
-                  <th className="py-2.5 px-3 font-medium text-right">B/S 1h</th>
-                  <th className="py-2.5 px-3 font-medium text-right">5p</th>
-                  <th className="py-2.5 px-3 font-medium text-right">Tuổi</th>
-                  <th className="py-2.5 px-4 font-medium text-right">Kiểm tra</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60 text-xs">
-                {discoverItems.slice(0, 18).map((item) => (
-                  <tr key={`${item.mint}-${item.poolAddress}`} className="hover:bg-slate-800/30">
-                    <td className="py-2.5 px-4">
-                      <div>
-                        <span className="font-semibold text-slate-100">${item.symbol}</span>
-                        <span className="text-slate-600 mx-1.5">·</span>
-                        <span className="font-mono text-slate-400">{shortAddr(item.mint)}</span>
+          <>
+            {/* Mobile Compact Feed Cards (Zero horizontal scroll!) */}
+            <div className="md:hidden divide-y divide-slate-800/70">
+              {mobileFeedSlice.map((item) => (
+                <div key={`${item.mint}-${item.poolAddress}`} className="p-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-slate-100 truncate">
+                          ${item.symbol}
+                        </span>
+                        <span
+                          className={`text-[11px] font-mono ${
+                            item.directMeteora ? 'text-emerald-400' : 'text-slate-400'
+                          }`}
+                        >
+                          {item.dex}
+                        </span>
                       </div>
-                      <a
-                        href={debotUrl(item.mint)}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-0.5"
+                      <div className="text-xs font-mono text-slate-400 mt-0.5">
+                        {shortAddr(item.mint)}
+                      </div>
+                    </div>
+
+                    <div className="text-right font-mono tabular-nums shrink-0">
+                      <div className="text-sm font-medium text-slate-100">{fmtUsd(item.mc)}</div>
+                      <div
+                        className={`text-[11px] ${
+                          item.chg5m >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
                       >
-                        <span>Mở debot.ai</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono whitespace-nowrap">
-                      <span className={item.directMeteora ? 'text-emerald-400' : 'text-slate-400'}>
-                        {item.dex}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
-                      {fmtUsd(item.mc)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
-                      {fmtUsd(item.liqUsd)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
-                      {fmtUsd(item.vol1h)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
-                      {item.bs.toFixed(2)}
-                    </td>
-                    <td
-                      className={`py-2.5 px-3 text-right font-mono tabular-nums ${
-                        item.chg5m >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
+                        5p {item.chg5m >= 0 ? `+${item.chg5m.toFixed(1)}%` : `${item.chg5m.toFixed(1)}%`}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-mono text-slate-400 tabular-nums">
+                    <span>LP {fmtUsd(item.liqUsd)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Vol {fmtUsd(item.vol1h)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>B/S {item.bs.toFixed(2)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{fmtAgeMin(item.ageMin)}</span>
+                  </div>
+
+                  <div className="flex items-center justify-between pt-0.5">
+                    <a
+                      href={debotUrl(item.mint)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="min-h-[36px] inline-flex items-center gap-1.5 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
                     >
-                      {item.chg5m >= 0 ? `+${item.chg5m.toFixed(1)}%` : `${item.chg5m.toFixed(1)}%`}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono text-slate-400 tabular-nums">
-                      {fmtAgeMin(item.ageMin)}
-                    </td>
-                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => onInspectMint(item.mint)}
-                        className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
-                      >
-                        Phân tích CA
-                      </button>
-                    </td>
+                      <span>Mở debot.ai</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => onInspectMint(item.mint)}
+                      className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-emerald-300 border border-emerald-500/40 rounded-md cursor-pointer"
+                    >
+                      Phân tích CA
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+              {discoverItems.length > 8 && (
+                <div className="p-3 text-center">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllFeed((v) => !v)}
+                    className="min-h-[40px] px-4 py-2 text-xs font-medium text-slate-300 hover:text-slate-100 border border-slate-800 rounded-md cursor-pointer"
+                  >
+                    {showAllFeed ? 'Thu gọn danh sách' : `Xem thêm (${discoverItems.length - 8} token)`}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Desktop Full Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800/80 text-xs text-slate-400">
+                    <th className="py-2.5 px-4 font-medium">Token</th>
+                    <th className="py-2.5 px-3 font-medium">DEX</th>
+                    <th className="py-2.5 px-3 font-medium text-right">MC</th>
+                    <th className="py-2.5 px-3 font-medium text-right">LP</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Vol 1h</th>
+                    <th className="py-2.5 px-3 font-medium text-right">B/S 1h</th>
+                    <th className="py-2.5 px-3 font-medium text-right">5p</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Tuổi</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Kiểm tra</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 text-xs">
+                  {discoverItems.slice(0, 18).map((item) => (
+                    <tr key={`${item.mint}-${item.poolAddress}`} className="hover:bg-slate-800/30">
+                      <td className="py-2.5 px-4">
+                        <div>
+                          <span className="font-semibold text-slate-100">${item.symbol}</span>
+                          <span className="text-slate-600 mx-1.5">·</span>
+                          <span className="font-mono text-slate-400">{shortAddr(item.mint)}</span>
+                        </div>
+                        <a
+                          href={debotUrl(item.mint)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-0.5"
+                        >
+                          <span>Mở debot.ai</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono whitespace-nowrap">
+                        <span className={item.directMeteora ? 'text-emerald-400' : 'text-slate-400'}>
+                          {item.dex}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
+                        {fmtUsd(item.mc)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
+                        {fmtUsd(item.liqUsd)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
+                        {fmtUsd(item.vol1h)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
+                        {item.bs.toFixed(2)}
+                      </td>
+                      <td
+                        className={`py-2.5 px-3 text-right font-mono tabular-nums ${
+                          item.chg5m >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {item.chg5m >= 0 ? `+${item.chg5m.toFixed(1)}%` : `${item.chg5m.toFixed(1)}%`}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-400 tabular-nums">
+                        {fmtAgeMin(item.ageMin)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => onInspectMint(item.mint)}
+                          className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                        >
+                          Phân tích CA
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
     </div>

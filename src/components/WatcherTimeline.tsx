@@ -14,32 +14,32 @@ export function WatcherTimeline({
   onInspectMint,
 }: WatcherTimelineProps) {
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6">
       {/* Active Watchlist */}
       <section className="lg:col-span-5 border border-slate-800/80 bg-slate-900/60 rounded-lg overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-800/80 flex items-center justify-between">
+        <div className="p-3.5 sm:p-5 border-b border-slate-800/80 flex items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-100">Kèo đang theo dõi sau báo</h2>
+            <h2 className="text-sm sm:text-base font-semibold text-slate-100">Kèo đang theo dõi</h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Giám sát tường còn đủ thanh khoản, cảnh báo khi sát mép (NEAR_FRONT) hoặc rút tường.
+              Cảnh báo khi sát mép tường hoặc bị rút tường.
             </p>
           </div>
-          <span className="text-xs font-mono text-slate-300 tabular-nums">{watching.length} / 15</span>
+          <span className="text-xs font-mono text-slate-300 tabular-nums shrink-0">{watching.length} / 15</span>
         </div>
 
         {watching.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-400">
-            Chưa có kèo SIGNAL nào đang theo dõi. Khi có kèo mới hoặc khôi phục từ Supabase khi khởi động, kèo sẽ hiện tại đây.
+          <div className="p-6 sm:p-8 text-center text-xs text-slate-400">
+            Chưa có kèo SIGNAL nào đang theo dõi.
           </div>
         ) : (
           <div className="divide-y divide-slate-800/60">
             {watching.map((w) => (
-              <div key={w.mint} className="p-4 hover:bg-slate-800/30 transition-colors">
+              <div key={w.mint} className="p-3.5 sm:p-4 hover:bg-slate-800/30 transition-colors">
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
                     onClick={() => onInspectMint(w.mint)}
-                    className="text-sm font-semibold text-slate-100 hover:text-emerald-400 transition-colors cursor-pointer"
+                    className="min-h-[36px] text-sm font-semibold text-slate-100 hover:text-emerald-400 transition-colors cursor-pointer"
                   >
                     ${w.symbol}
                   </button>
@@ -47,7 +47,7 @@ export function WatcherTimeline({
                     {fmtRelativeTime(w.since)}
                   </span>
                 </div>
-                <div className="mt-1.5 grid grid-cols-2 gap-2 text-xs font-mono tabular-nums">
+                <div className="mt-1 grid grid-cols-2 gap-1.5 text-xs font-mono tabular-nums">
                   <div className="text-slate-400">
                     Entry: <span className="text-slate-200">{fmtPrice(w.entryPrice)}</span>
                   </div>
@@ -58,18 +58,18 @@ export function WatcherTimeline({
                     SL: <span className="text-rose-400">{fmtPrice(w.slPrice)}</span>
                   </div>
                   <div className="text-slate-400 text-right">
-                    Tường gốc: <span className="text-slate-200">{w.wallPct0.toFixed(1)}%</span>
+                    Tường: <span className="text-slate-200">{w.wallPct0.toFixed(1)}%</span>
                   </div>
                 </div>
                 <div className="mt-2 flex items-center justify-between text-xs text-slate-500 font-mono">
                   <div className="flex items-center gap-2">
-                    <span>Pool {shortAddr(w.pool)}</span>
+                    <span>{shortAddr(w.pool)}</span>
                     <span aria-hidden="true">·</span>
                     <a
                       href={debotUrl(w.mint)}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                      className="min-h-[32px] inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
                     >
                       <span>debot.ai</span>
                       <ExternalLink className="w-3 h-3" />

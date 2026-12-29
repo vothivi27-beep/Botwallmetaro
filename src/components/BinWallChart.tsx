@@ -27,32 +27,32 @@ export function BinWallChart({ wall, plan }: BinWallChartProps) {
   const frontX = wall.gapPct != null ? toX(wall.gapPct) : null;
 
   return (
-    <div className="border border-slate-800/80 bg-slate-950/60 rounded-lg p-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+    <div className="border border-slate-800/80 bg-slate-950/60 rounded-lg p-3 sm:p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 mb-3">
         <div>
-          <h4 className="text-sm font-semibold text-slate-100">
-            Cấu trúc Bin Meteora DLMM & Khoảng trống giá
+          <h4 className="text-xs sm:text-sm font-semibold text-slate-100">
+            Cấu trúc Bin Meteora DLMM
           </h4>
-          <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
+          <p className="text-[11px] sm:text-xs text-slate-400 mt-0.5 tabular-nums">
             {wall.binCount > 0
-              ? `${wall.binCount} bin tường · Bin step ${wall.binStep || '—'} · Tổng ${wall.wallPct.toFixed(2)}% supply`
-              : `Tổng tường ${wall.wallPct.toFixed(2)}% supply · Khoảng trống +${(wall.gapPct ?? 0).toFixed(1)}%`}
+              ? `${wall.binCount} bin · Step ${wall.binStep || '—'} · Tổng ${wall.wallPct.toFixed(2)}% supply`
+              : `Tổng tường ${wall.wallPct.toFixed(2)}% supply · Gap +${(wall.gapPct ?? 0).toFixed(1)}%`}
           </p>
         </div>
         {hovered ? (
-          <div className="text-xs font-mono text-slate-200 tabular-nums">
+          <div className="text-[11px] sm:text-xs font-mono text-slate-200 tabular-nums">
             Bin #{hovered.binId} · {hovered.ratioPct >= 0 ? `+${hovered.ratioPct}%` : `${hovered.ratioPct}%`}
             {hovered.price != null ? ` · ${fmtPrice(hovered.price)} ${wall.quoteSymbol || ''}` : ''}
-            {hovered.side === 'wall' ? ` · ${hovered.memePctSupply.toFixed(2)}% supply` : ''}
+            {hovered.side === 'wall' ? ` · ${hovered.memePctSupply.toFixed(2)}%` : ''}
           </div>
         ) : (
-          <div className="text-xs font-mono text-slate-400 tabular-nums">
+          <div className="text-[11px] sm:text-xs font-mono text-slate-400 tabular-nums">
             Active {fmtPrice(wall.activePrice)} {wall.quoteSymbol || ''}
           </div>
         )}
       </div>
 
-      <div className="relative w-full h-44 select-none">
+      <div className="relative w-full h-40 sm:h-44 select-none">
         <svg viewBox="0 0 800 176" className="w-full h-full overflow-visible">
           {/* Baseline */}
           <line x1="20" y1="142" x2="780" y2="142" stroke="#1e293b" strokeWidth="1" />
@@ -90,6 +90,7 @@ export function BinWallChart({ wall, plan }: BinWallChartProps) {
                   className="cursor-pointer transition-opacity"
                   onMouseEnter={() => setHovered(b)}
                   onMouseLeave={() => setHovered(null)}
+                  onClick={() => setHovered((prev) => (prev?.binId === b.binId ? null : b))}
                 />
               );
             })

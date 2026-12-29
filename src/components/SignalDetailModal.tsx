@@ -39,26 +39,28 @@ export function SignalDetailModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-slate-950/75 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-end sm:items-stretch justify-end bg-slate-950/75 backdrop-blur-xs"
       role="dialog"
       aria-modal="true"
       aria-label={`Chi tiết ${signal.symbol}`}
       onClick={onClose}
     >
       <div
-        className="relative w-full max-w-2xl h-full overflow-y-auto bg-slate-900 border-l border-slate-800 p-6 flex flex-col gap-6"
+        className="relative w-full max-w-2xl max-h-[92dvh] sm:max-h-full sm:h-full overflow-y-auto bg-slate-900 border-t sm:border-t-0 sm:border-l border-slate-800 rounded-t-2xl sm:rounded-none p-4 sm:p-6 pb-8 sm:pb-6 flex flex-col gap-5 sm:gap-6"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-slate-800 pb-4">
+        <div className="w-10 h-1 bg-slate-700 rounded-full mx-auto -mt-1 sm:hidden shrink-0" />
+
+        <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-4">
           <div className="min-w-0">
-            <div className="flex items-center gap-3 text-xs font-mono">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
               <span className={meta.textClass}>{meta.label}</span>
               <span aria-hidden="true" className="text-slate-600">·</span>
               <span className="text-slate-400 tabular-nums">Điểm {signal.score}/100</span>
               <span aria-hidden="true" className="text-slate-600">·</span>
               <span className="text-slate-400">{fmtRelativeTime(signal.updatedAt || signal.at)}</span>
             </div>
-            <h2 className="text-2xl font-semibold text-slate-50 mt-1 tracking-tight">
+            <h2 className="text-xl sm:text-2xl font-semibold text-slate-50 mt-1 tracking-tight">
               ${signal.symbol}
             </h2>
             <div className="flex items-center gap-2 mt-1">
@@ -66,39 +68,39 @@ export function SignalDetailModal({
               <button
                 type="button"
                 onClick={copyMint}
-                className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-emerald-400 px-2 py-1 rounded border border-slate-800 hover:border-slate-700 transition-colors cursor-pointer shrink-0"
+                className="min-h-[36px] inline-flex items-center gap-1 text-xs text-slate-300 hover:text-emerald-400 px-2.5 py-1 rounded border border-slate-800 hover:border-slate-700 transition-colors cursor-pointer shrink-0"
               >
                 {copiedMint ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedMint ? 'Đã chép' : 'Copy CA'}</span>
+                <span>{copiedMint ? 'Đã chép' : 'Copy'}</span>
               </button>
             </div>
             <a
               href={debotUrl(signal.mint)}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-1.5"
+              className="min-h-[36px] inline-flex items-center gap-1.5 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-1"
             >
               <span>Mở trên app debot.ai</span>
-              <ExternalLink className="w-3 h-3" />
+              <ExternalLink className="w-3.5 h-3.5" />
             </a>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             {onReevaluate && (
               <button
                 type="button"
                 disabled={reloading}
                 onClick={() => onReevaluate(signal.mint)}
-                className="px-3 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                className="min-h-[40px] px-3 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors whitespace-nowrap cursor-pointer"
               >
-                {reloading ? 'Đang đọc RPC...' : 'Kiểm tra lại'}
+                {reloading ? 'Đang đọc...' : 'Kiểm tra lại'}
               </button>
             )}
             <button
               type="button"
               onClick={onClose}
               aria-label="Đóng"
-              className="p-2 text-slate-400 hover:text-slate-100 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-400 hover:text-slate-100 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Eye, Radar, Search, SlidersHorizontal } from 'lucide-react';
 import { InfraSetupPanel } from './components/InfraSetupPanel';
 import { MintInspector } from './components/MintInspector';
 import { SignalDetailModal } from './components/SignalDetailModal';
@@ -185,6 +186,12 @@ export default function App() {
   const openInspectorForMint = (mint: string) => {
     setInspectTargetMint(mint);
     setTab('inspector');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const switchTab = (next: TabKey) => {
+    setTab(next);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const locked = Boolean(overview?.integrations.authProtected && !overview.integrations.authenticated);
@@ -198,13 +205,13 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100 flex flex-col">
-      {/* Top Bar: 3-zone contract */}
-      <header className="border-b border-slate-800/80 bg-[#090d16]/95 sticky top-0 z-30 backdrop-blur-xs">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+      {/* Compact single-row Top Bar (48px mobile, 64px desktop) */}
+      <header className="border-b border-slate-800/80 bg-[#090d16]/95 sticky top-0 z-30 backdrop-blur-md">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-12 md:h-16 flex items-center justify-between gap-4 md:gap-8">
           <button
             type="button"
-            onClick={() => setTab('signals')}
-            className="text-lg font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => switchTab('signals')}
+            className="text-base md:text-lg font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             Meteora Wall Radar
           </button>
@@ -221,7 +228,7 @@ export default function App() {
               <button
                 key={key}
                 type="button"
-                onClick={() => setTab(key)}
+                onClick={() => switchTab(key)}
                 className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   tab === key
                     ? 'border-emerald-500 text-slate-50'
@@ -233,76 +240,53 @@ export default function App() {
             ))}
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center shrink-0">
             {locked ? (
               <button
                 type="button"
-                onClick={() => setTab('signals')}
-                className="px-4 py-2 text-xs font-medium bg-amber-600 hover:bg-amber-500 text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={() => switchTab('signals')}
+                className="px-3.5 py-1.5 md:px-4 md:py-2 text-xs font-medium bg-amber-600 hover:bg-amber-500 text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Nhập CHECK_KEY
+                Mở khóa
               </button>
             ) : (
               <button
                 type="button"
                 disabled={scanning}
                 onClick={handleTriggerScan}
-                className="px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="px-3.5 py-1.5 md:px-4 md:py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {scanning ? 'Đang quét...' : 'Quét vòng mới'}
+                {scanning ? 'Đang quét...' : 'Quét ngay'}
               </button>
             )}
           </div>
         </div>
-
-        {/* Mobile navigation row */}
-        <div className="md:hidden border-t border-slate-800/70 px-4 py-2 flex items-center gap-4 overflow-x-auto text-xs">
-          {(
-            [
-              ['signals', 'Tín hiệu'],
-              ['inspector', 'Kiểm tra CA'],
-              ['watcher', 'Theo dõi'],
-              ['infra', 'Hạ tầng'],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setTab(key)}
-              className={`whitespace-nowrap shrink-0 py-1 font-medium cursor-pointer ${
-                tab === key ? 'text-emerald-400' : 'text-slate-400'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
       </header>
 
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 pt-4 pb-24 md:py-6 space-y-4 md:space-y-6">
         {/* Unlock Console Form if CHECK_KEY is enabled on server */}
         {locked && (
-          <section className="border border-amber-500/40 bg-slate-900/90 rounded-lg p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <section className="border border-amber-500/40 bg-slate-900/90 rounded-lg p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
                 Server đang bật bảo vệ bằng CHECK_KEY
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Nhập CHECK_KEY để xem dữ liệu tín hiệu, kiểm tra CA và tinh chỉnh ngưỡng lọc.
+                Nhập khóa để mở tra cứu CA và chỉnh bộ lọc.
               </p>
               {authError && <p className="text-xs text-rose-400 mt-1">{authError}</p>}
             </div>
-            <form onSubmit={handleUnlock} className="flex items-center gap-2 shrink-0">
+            <form onSubmit={handleUnlock} className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
               <input
                 type="password"
                 value={keyInput}
                 onChange={(e) => setKeyInput(e.target.value)}
                 placeholder="Nhập CHECK_KEY..."
-                className="px-3 py-2 text-xs font-mono bg-slate-950 border border-slate-800 rounded-md text-slate-100 focus:outline-none focus:border-emerald-500 w-48"
+                className="flex-1 sm:w-48 px-3 py-2 text-base sm:text-xs font-mono bg-slate-950 border border-slate-800 rounded-md text-slate-100 focus:outline-none focus:border-emerald-500"
               />
               <button
                 type="submit"
-                className="px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                className="min-h-[40px] px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white rounded-md transition-colors whitespace-nowrap cursor-pointer"
               >
                 Mở khóa
               </button>
@@ -310,13 +294,17 @@ export default function App() {
           </section>
         )}
 
-        {/* Operational KPI Strip */}
-        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 border border-slate-800/80 bg-slate-900/60 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-slate-800/80">
-          <div className="p-4 sm:p-5">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>Quota Helius hôm nay</span>
+        {/* Operational KPI Strip: visible on desktop always, on mobile only on main Signals tab so Inspector/Settings open straight to the controls */}
+        <section
+          className={`${
+            tab === 'signals' ? 'grid' : 'hidden md:grid'
+          } grid-cols-2 lg:grid-cols-4 border border-slate-800/80 bg-slate-900/60 rounded-lg overflow-hidden`}
+        >
+          <div className="p-3 sm:p-4 lg:p-5 border-b border-r border-slate-800/80 lg:border-b-0">
+            <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs text-slate-400">
+              <span className="truncate">Quota Helius</span>
               <span
-                className={`font-mono ${
+                className={`font-mono whitespace-nowrap shrink-0 ${
                   credits?.exhausted
                     ? 'text-rose-400'
                     : credits?.throttled
@@ -325,16 +313,16 @@ export default function App() {
                 }`}
               >
                 {credits?.exhausted
-                  ? 'Hết hạn mức'
+                  ? 'Hết'
                   : credits?.throttled
-                    ? 'Giảm tốc 75%'
-                    : 'Bình thường'}
+                    ? 'Chậm'
+                    : `${creditPct}%`}
               </span>
             </div>
-            <div className="text-xl font-mono font-semibold text-slate-50 mt-1.5 tabular-nums">
-              {credits ? `${credits.today.toLocaleString()} / ${credits.dailyBudget.toLocaleString()}` : '—'}
+            <div className="text-sm sm:text-xl font-mono font-semibold text-slate-50 mt-1 tabular-nums truncate">
+              {credits ? `${credits.today.toLocaleString()} / ${(credits.dailyBudget / 1000).toFixed(0)}K` : '—'}
             </div>
-            <div className="w-full h-1.5 bg-slate-800 rounded-full mt-2.5 overflow-hidden">
+            <div className="w-full h-1 bg-slate-800 rounded-full mt-2 overflow-hidden">
               <div
                 className={`h-full transition-all ${
                   credits?.exhausted
@@ -348,72 +336,72 @@ export default function App() {
             </div>
           </div>
 
-          <div className="p-4 sm:p-5">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>Bộ quét nền & Theo dõi</span>
+          <div className="p-3 sm:p-4 lg:p-5 border-b border-slate-800/80 lg:border-b-0 lg:border-r">
+            <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs text-slate-400">
+              <span className="truncate">Quét nền</span>
               {overview?.integrations.heliusRpc && !locked && (
                 <button
                   type="button"
                   onClick={handleTogglePause}
-                  className="text-xs text-slate-300 hover:text-emerald-400 underline underline-offset-2 cursor-pointer"
+                  className="text-[11px] sm:text-xs text-slate-300 hover:text-emerald-400 underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {overview.scannerPaused ? 'Tiếp tục' : 'Tạm dừng'}
+                  {overview.scannerPaused ? 'Chạy tiếp' : 'Tạm dừng'}
                 </button>
               )}
             </div>
-            <div className="text-xl font-mono font-semibold text-slate-50 mt-1.5 tabular-nums">
-              {overview ? `${overview.watching.length} / 15 kèo` : '—'}
+            <div className="text-sm sm:text-xl font-mono font-semibold text-slate-50 mt-1 tabular-nums">
+              {overview ? `${overview.watching.length}/15 theo dõi` : '—'}
             </div>
-            <div className="text-xs text-slate-400 mt-2 font-mono">
+            <div className="text-[11px] sm:text-xs text-slate-400 mt-1 font-mono truncate">
               {!overview?.integrations.heliusRpc
-                ? 'Chờ HELIUS_RPC_URL'
+                ? 'Chờ Helius RPC'
                 : overview.scannerPaused
-                  ? 'Đã tạm dừng quét'
-                  : `Quét lần cuối: ${fmtRelativeTime(overview.lastScan)}`}
+                  ? 'Đang tạm dừng'
+                  : `Quét: ${fmtRelativeTime(overview.lastScan)}`}
             </div>
           </div>
 
-          <div className="p-4 sm:p-5">
-            <div className="text-xs text-slate-400">Tín hiệu trong bộ nhớ</div>
-            <div className="text-xl font-mono font-semibold text-slate-50 mt-1.5 tabular-nums">
+          <div className="p-3 sm:p-4 lg:p-5 border-r border-slate-800/80">
+            <div className="text-[11px] sm:text-xs text-slate-400">Tín hiệu hôm nay</div>
+            <div className="text-sm sm:text-xl font-mono font-semibold text-slate-50 mt-1 tabular-nums">
               {signalCount} SIGNAL · {watchCount} WATCH
             </div>
-            <div className="text-xs text-slate-400 mt-2 font-mono tabular-nums">
-              {overview ? `${overview.stats.scans} vòng · ${overview.stats.lookups} lượt tra` : '—'}
+            <div className="text-[11px] sm:text-xs text-slate-400 mt-1 font-mono tabular-nums truncate">
+              {overview ? `${overview.stats.scans} vòng · ${overview.stats.lookups} tra` : '—'}
             </div>
           </div>
 
-          <div className="p-4 sm:p-5">
-            <div className="text-xs text-slate-400">Kết nối hạ tầng Free</div>
-            <div className="text-sm font-mono font-semibold text-slate-100 mt-2 space-x-2">
+          <div className="p-3 sm:p-4 lg:p-5">
+            <div className="text-[11px] sm:text-xs text-slate-400">Kết nối Free</div>
+            <div className="text-xs sm:text-sm font-mono font-semibold text-slate-100 mt-1.5 flex items-center gap-1.5 flex-wrap">
               <span className={overview?.integrations.heliusRpc ? 'text-emerald-400' : 'text-amber-400'}>
                 Helius {overview?.integrations.heliusRpc ? 'OK' : 'Thiếu'}
               </span>
               <span className="text-slate-600">·</span>
               <span className={overview?.integrations.supabase ? 'text-emerald-400' : 'text-amber-400'}>
-                Supabase {overview?.integrations.supabase ? 'OK' : 'Chưa nối'}
+                SB {overview?.integrations.supabase ? 'OK' : 'Off'}
               </span>
               <span className="text-slate-600">·</span>
               <span className={overview?.integrations.telegram ? 'text-emerald-400' : 'text-slate-500'}>
-                TG {overview?.integrations.telegram ? 'Bật' : 'Tắt'}
+                TG {overview?.integrations.telegram ? 'On' : 'Off'}
               </span>
             </div>
-            <div className="text-xs text-slate-400 mt-2 font-mono tabular-nums">
-              Uptime {overview ? `${overview.uptimeSec}s` : '—'} · Tháng {credits ? credits.month.toLocaleString() : 0} cr
+            <div className="text-[11px] sm:text-xs text-slate-400 mt-1 font-mono tabular-nums truncate">
+              Up {overview ? `${overview.uptimeSec}s` : '—'} · Tháng {credits ? credits.month.toLocaleString() : 0}
             </div>
           </div>
         </section>
 
         {(bannerMessage || overviewError) && (
-          <div className="px-4 py-3 border border-slate-800 bg-slate-900 rounded-lg text-xs text-slate-200 flex items-center justify-between gap-4">
-            <span>{overviewError || bannerMessage}</span>
+          <div className="px-3.5 py-2.5 border border-slate-800 bg-slate-900 rounded-lg text-xs text-slate-200 flex items-center justify-between gap-3">
+            <span className="min-w-0 break-words">{overviewError || bannerMessage}</span>
             <button
               type="button"
               onClick={() => {
                 setBannerMessage(null);
                 setOverviewError(null);
               }}
-              className="text-slate-400 hover:text-slate-200 cursor-pointer"
+              className="min-h-[36px] px-2 text-slate-400 hover:text-slate-200 shrink-0 cursor-pointer"
             >
               Ẩn
             </button>
@@ -422,9 +410,9 @@ export default function App() {
 
         {/* Active Tab Workspace */}
         {loadingOverview && !overview ? (
-          <div className="border border-slate-800/80 bg-slate-900/60 rounded-lg p-6 space-y-3">
-            <div className="h-6 w-56 bg-slate-800 rounded animate-pulse" />
-            <div className="h-40 w-full bg-slate-800/50 rounded animate-pulse" />
+          <div className="border border-slate-800/80 bg-slate-900/60 rounded-lg p-5 space-y-3">
+            <div className="h-6 w-48 bg-slate-800 rounded animate-pulse" />
+            <div className="h-36 w-full bg-slate-800/50 rounded animate-pulse" />
           </div>
         ) : (
           <>
@@ -467,12 +455,46 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-slate-800/80 py-4 px-4 sm:px-6 text-xs text-slate-500">
-        <div className="max-w-[1440px] mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+      <footer className="hidden md:block border-t border-slate-800/80 py-4 px-6 text-xs text-slate-500">
+        <div className="max-w-[1440px] mx-auto flex items-center justify-between gap-2">
           <span>Meteora Wall Radar · Chỉ đọc dữ liệu on-chain công khai, không giữ private key.</span>
           <span>Điểm số và kế hoạch TP/SL dùng để paper-trade và hiệu chỉnh, không phải lời khuyên đầu tư.</span>
         </div>
       </footer>
+
+      {/* Mobile Fixed Thumb Bottom Navigation Bar */}
+      <nav
+        aria-label="Điều hướng chính"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#090d16]/95 backdrop-blur-md border-t border-slate-800/90 pb-safe"
+      >
+        <div className="grid grid-cols-4 h-14 items-center">
+          {(
+            [
+              ['signals', 'Tín hiệu', Radar],
+              ['inspector', 'Kiểm tra', Search],
+              ['watcher', 'Theo dõi', Eye],
+              ['infra', 'Cài đặt', SlidersHorizontal],
+            ] as const
+          ).map(([key, label, Icon]) => {
+            const active = tab === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => switchTab(key)}
+                className={`h-full flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
+                  active ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Icon className="w-5 h-5" strokeWidth={active ? 2.25 : 1.75} />
+                <span className="text-[11px] font-medium leading-none whitespace-nowrap">
+                  {label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       <SignalDetailModal
         signal={selectedSignal}
