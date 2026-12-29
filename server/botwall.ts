@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { Connection, PublicKey } from '@solana/web3.js';
+import { address, createDefaultRpcTransport, createSolanaRpcFromTransport } from '@solana/kit';
 import type {
   BinBucket,
   DiscoverCandidate,
@@ -340,51 +341,65 @@ function creditRatio(): number {
 export const isThrottled = (): boolean => creditRatio() >= 0.75;
 export const isBudgetExhausted = (): boolean => creditRatio() >= 1.0;
 
-let rpcNext = 0;
-async function meteredHeliusFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  const slot = Math.max(Date.now(), rpcNext);
-  rpcNext = slot + ENV_CFG.rpcMinGapMs;
-  if (slot > Date.now()) await sleep(slot - Date.now());
-
+function recordRpcCredits(payload: unknown) {
   rolloverCredits();
   let cost = 1;
   let gpaCount = 0;
   let callCount = 1;
-  try {
-    const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
-    const items = Array.isArray(body) ? body : body ? [body] : [];
-    if (items.length) {
-      callCount = items.length;
-      cost = 0;
-      for (const req of items) {
-        if (req?.method === 'getProgramAccounts') {
-          cost += 10;
-          gpaCount++;
-        } else {
-          cost += 1;
-        }
+  const items = Array.isArray(payload) ? payload : payload ? [payload] : [];
+  if (items.length) {
+    callCount = items.length;
+    cost = 0;
+    for (const req of items) {
+      if ((req as { method?: string })?.method === 'getProgramAccounts') {
+        cost += 10;
+        gpaCount++;
+      } else {
+        cost += 1;
       }
     }
-  } catch {
-    cost = 1;
   }
-
   state.credits.today += cost;
   state.credits.month += cost;
   state.credits.rpcCallsToday += callCount;
   state.credits.gpaToday += gpaCount;
+}
 
+let rpcNext = 0;
+async function waitRpcSlot() {
+  const slot = Math.max(Date.now(), rpcNext);
+  rpcNext = slot + ENV_CFG.rpcMinGapMs;
+  if (slot > Date.now()) await sleep(slot - Date.now());
+}
+
+async function meteredHeliusFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  await waitRpcSlot();
+  try {
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    recordRpcCredits(body);
+  } catch {
+    recordRpcCredits(null);
+  }
   return fetch(input, { ...init, signal: init.signal || AbortSignal.timeout(15000) });
 }
 
 let conn: Connection | null = null;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let dlmmRpc: any = null;
 let connInitWarning: string | null = ENV_CFG.rpcWarning || ENV_CFG.sbWarning || null;
 if (ENV_CFG.rpc) {
   try {
     conn = new Connection(ENV_CFG.rpc, { commitment: 'confirmed', fetch: meteredHeliusFetch });
+    const baseTransport = createDefaultRpcTransport({ url: ENV_CFG.rpc });
+    dlmmRpc = createSolanaRpcFromTransport(async (req) => {
+      await waitRpcSlot();
+      recordRpcCredits((req as { payload?: unknown })?.payload);
+      return baseTransport(req);
+    });
   } catch (e: unknown) {
     connInitWarning = `Lỗi khởi tạo Helius RPC: ${(e as Error).message}`;
     conn = null;
+    dlmmRpc = null;
   }
 }
 if (connInitWarning) {
@@ -451,7 +466,7 @@ async function getMintMeta(mint: string) {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function getPoolInstance(poolAddr: string): Promise<any> {
-  if (!conn || !DLMM) throw new Error('Chưa cấu hình HELIUS_RPC_URL hoặc SDK DLMM');
+  if (!dlmmRpc || !DLMM) throw new Error('Chưa cấu hình HELIUS_RPC_URL hoặc SDK DLMM');
   const cached = state.poolCache.get(poolAddr);
   if (cached && Date.now() - cached.at < ENV_CFG.poolCacheMin * 60000) {
     const poolObj = cached.pool as { refetchStates?: () => Promise<void> };
@@ -464,7 +479,7 @@ async function getPoolInstance(poolAddr: string): Promise<any> {
       }
     }
   }
-  const pool = await withRetry(() => DLMM.create(conn, new PublicKey(poolAddr)), 'DLMM.create');
+  const pool = await withRetry(() => DLMM.create(dlmmRpc, address(poolAddr)), 'DLMM.create');
   state.poolCache.set(poolAddr, { pool, at: Date.now() });
   return pool;
 }
@@ -601,19 +616,58 @@ export function computeWall(params: {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function traceOwners(pool: any, idLo: number | null, idHi: number | null): Promise<WallOwner[] | null> {
   try {
-    const accs = (await Promise.race([
-      pool.program.account.positionV2.all([{ memcmp: { offset: 8, bytes: pool.pubkey.toBase58() } }]),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('traceOwners timeout')), 8000)),
-    ])) as Array<{ account: { upperBinId: number; lowerBinId: number; owner: { toBase58(): string } } }>;
     const by = new Map<string, WallOwner>();
-    for (const { account: a } of accs) {
-      if (idLo == null || idHi == null || a.upperBinId < idLo || a.lowerBinId > idHi) continue;
-      const o = a.owner.toBase58();
-      const cur = by.get(o) || { owner: o, positions: 0 };
-      cur.positions++;
-      by.set(o, cur);
+    if (
+      dlmmRpc &&
+      typeof DlmmPkg?.positionV2Filter === 'function' &&
+      typeof DlmmPkg?.positionLbPairFilter === 'function' &&
+      typeof DlmmPkg?.getPositionV2Decoder === 'function'
+    ) {
+      const programAddr = String(pool.programAddress || DlmmPkg.LB_CLMM_PROGRAM_ADDRESS || DLMM_PROGRAM);
+      const poolKey = String(pool.pubkey);
+      const accs = (await Promise.race([
+        dlmmRpc
+          .getProgramAccounts(address(programAddr), {
+            encoding: 'base64',
+            filters: [DlmmPkg.positionV2Filter(), DlmmPkg.positionLbPairFilter(address(poolKey))],
+          })
+          .send(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('traceOwners timeout')), 8000)),
+      ])) as Array<{ account: { data: [string, string] | string } }>;
+      const decoder = DlmmPkg.getPositionV2Decoder();
+      for (const item of accs) {
+        const b64 = Array.isArray(item.account?.data) ? item.account.data[0] : item.account?.data;
+        if (!b64) continue;
+        const pos = decoder.decode(Buffer.from(b64, 'base64')) as {
+          upperBinId: number;
+          lowerBinId: number;
+          owner: string;
+        };
+        if (idLo == null || idHi == null || pos.upperBinId < idLo || pos.lowerBinId > idHi) continue;
+        const o = String(pos.owner);
+        const cur = by.get(o) || { owner: o, positions: 0 };
+        cur.positions++;
+        by.set(o, cur);
+      }
+      return [...by.values()].slice(0, 5);
     }
-    return [...by.values()].slice(0, 5);
+
+    if (pool.program?.account?.positionV2?.all) {
+      const accs = (await Promise.race([
+        pool.program.account.positionV2.all([{ memcmp: { offset: 8, bytes: pool.pubkey.toBase58() } }]),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('traceOwners timeout')), 8000)),
+      ])) as Array<{ account: { upperBinId: number; lowerBinId: number; owner: { toBase58(): string } } }>;
+      for (const { account: a } of accs) {
+        if (idLo == null || idHi == null || a.upperBinId < idLo || a.lowerBinId > idHi) continue;
+        const o = a.owner.toBase58();
+        const cur = by.get(o) || { owner: o, positions: 0 };
+        cur.positions++;
+        by.set(o, cur);
+      }
+      return [...by.values()].slice(0, 5);
+    }
+
+    return null;
   } catch (e: unknown) {
     log('traceOwners lỗi:', (e as Error).message);
     return null;
@@ -623,8 +677,8 @@ async function traceOwners(pool: any, idLo: number | null, idHi: number | null):
 async function analyzeWall(poolAddr: string, mint: string, { keepPool = false } = {}): Promise<(WallAnalysis & { _pool?: unknown }) | null> {
   const pool = await getPoolInstance(poolAddr);
   const lb = pool.lbPair;
-  const xMint = lb.tokenXMint.toBase58();
-  const yMint = lb.tokenYMint.toBase58();
+  const xMint = typeof lb.tokenXMint === 'string' ? lb.tokenXMint : lb.tokenXMint.toBase58();
+  const yMint = typeof lb.tokenYMint === 'string' ? lb.tokenYMint : lb.tokenYMint.toBase58();
   const memeIsX = xMint === mint;
   if (!memeIsX && yMint !== mint) return null;
   const quoteMint = memeIsX ? yMint : xMint;
@@ -1085,16 +1139,19 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
   const rankPool = (w: WallAnalysis) =>
     (w.oneSided === true ? 1e6 : 0) + (w.gapPct != null ? 1e3 : 0) + (w.wallPct || 0);
   let best: (WallAnalysis & { _pool?: unknown }) | null = null;
+  let lastAnalyzeErr = '';
   for (const addr of dlmmPools) {
     try {
       const w = await analyzeWall(addr, mint, { keepPool: true });
       if (w && (!best || rankPool(w) > rankPool(best))) best = w;
     } catch (e: unknown) {
-      log(`analyzeWall ${addr.slice(0, 6)}… lỗi: ${(e as Error).message}`);
+      lastAnalyzeErr = (e as Error).message;
+      log(`analyzeWall ${addr.slice(0, 6)}… lỗi: ${lastAnalyzeErr}`);
     }
   }
   if (!best) {
-    return { mint, symbol, score: 0, status: 'SKIP', reason: 'không đọc được bin', fails: ['không đọc được bin'], market };
+    const errMsg = lastAnalyzeErr ? `không đọc được bin (${lastAnalyzeErr.slice(0, 90)})` : 'không đọc được bin';
+    return { mint, symbol, score: 0, status: 'SKIP', reason: errMsg, fails: [errMsg], market };
   }
 
   let d = decide(market, best);
