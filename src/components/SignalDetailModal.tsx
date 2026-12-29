@@ -1,0 +1,296 @@
+import { useState } from 'react';
+import { Check, Copy, ExternalLink, X } from 'lucide-react';
+import type { WallSignalRecord } from '../types/wall';
+import { fmtAgeMin, fmtPrice, fmtRelativeTime, fmtUsd, shortAddr, statusMeta } from '../utils/format';
+import { BinWallChart } from './BinWallChart';
+
+interface SignalDetailModalProps {
+  signal: WallSignalRecord | null;
+  onClose: () => void;
+  onReevaluate?: (mint: string) => void;
+  reloading?: boolean;
+}
+
+export function SignalDetailModal({
+  signal,
+  onClose,
+  onReevaluate,
+  reloading = false,
+}: SignalDetailModalProps) {
+  const [copiedMint, setCopiedMint] = useState(false);
+
+  if (!signal) return null;
+
+  const meta = statusMeta(signal.status);
+  const w = signal.wall;
+  const p = signal.plan;
+  const m = signal.market;
+  const quote = w?.quoteSymbol || 'Quote';
+
+  const copyMint = async () => {
+    try {
+      await navigator.clipboard.writeText(signal.mint);
+      setCopiedMint(true);
+      setTimeout(() => setCopiedMint(false), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-slate-950/75 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Chi tiết ${signal.symbol}`}
+      onClick={onClose}
+    >
+      <div
+        className="relative w-full max-w-2xl h-full overflow-y-auto bg-slate-900 border-l border-slate-800 p-6 flex flex-col gap-6"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-4 border-b border-slate-800 pb-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-3 text-xs font-mono">
+              <span className={meta.textClass}>{meta.label}</span>
+              <span aria-hidden="true" className="text-slate-600">·</span>
+              <span className="text-slate-400 tabular-nums">Điểm {signal.score}/100</span>
+              <span aria-hidden="true" className="text-slate-600">·</span>
+              <span className="text-slate-400">{fmtRelativeTime(signal.updatedAt || signal.at)}</span>
+            </div>
+            <h2 className="text-2xl font-semibold text-slate-50 mt-1 tracking-tight">
+              ${signal.symbol}
+            </h2>
+            <div className="flex items-center gap-2 mt-1">
+              <span className="text-xs font-mono text-slate-400 truncate">{signal.mint}</span>
+              <button
+                type="button"
+                onClick={copyMint}
+                className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-emerald-400 px-2 py-1 rounded border border-slate-800 hover:border-slate-700 transition-colors cursor-pointer shrink-0"
+              >
+                {copiedMint ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedMint ? 'Đã chép' : 'Copy CA'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {onReevaluate && (
+              <button
+                type="button"
+                disabled={reloading}
+                onClick={() => onReevaluate(signal.mint)}
+                className="px-3 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {reloading ? 'Đang đọc RPC...' : 'Kiểm tra lại'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Đóng"
+              className="p-2 text-slate-400 hover:text-slate-100 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Chart */}
+        {w && <BinWallChart wall={w} plan={p} />}
+
+        {/* Trade Plan */}
+        {p && (
+          <div>
+            <h3 className="text-sm font-semibold text-slate-200 mb-2.5">Kế hoạch giao dịch (Paper-trade)</h3>
+            <div className="grid grid-cols-2 sm:grid-cols-4 border border-slate-800 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-slate-800 bg-slate-950/50">
+              <div className="p-3.5">
+                <div className="text-xs text-slate-400">Entry tham chiếu</div>
+                <div className="text-sm font-mono font-semibold text-slate-100 mt-1 tabular-nums">
+                  {fmtPrice(p.entryRef)} {quote}
+                </div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-xs text-slate-400">Take Profit (+{p.tpPct?.toFixed(1)}%)</div>
+                <div className="text-sm font-mono font-semibold text-emerald-400 mt-1 tabular-nums">
+                  {fmtPrice(p.tpPrice)} {quote}
+                </div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-xs text-slate-400">Stop Loss (-{p.slPct}%)</div>
+                <div className="text-sm font-mono font-semibold text-rose-400 mt-1 tabular-nums">
+                  {fmtPrice(p.slPrice)} {quote}
+                </div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-xs text-slate-400">Tỷ lệ R:R</div>
+                <div className="text-sm font-mono font-semibold text-amber-300 mt-1 tabular-nums">
+                  {p.rr != null ? `${p.rr}x` : '—'}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Market & Wall Metrics */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-200 mb-2.5">Thông số Tường Meteora</h3>
+            <dl className="space-y-2 text-xs border-t border-slate-800 pt-2.5">
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Khoảng trống tới mép</dt>
+                <dd className="font-mono text-emerald-300 tabular-nums">
+                  {w?.gapPct != null ? `+${w.gapPct.toFixed(1)}%` : '—'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Tỷ lệ supply trong tường</dt>
+                <dd className="font-mono text-slate-100 tabular-nums">
+                  {w?.wallPct != null ? `${w.wallPct.toFixed(2)}%` : '—'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Giá trị tường ({quote})</dt>
+                <dd className="font-mono text-slate-100 tabular-nums">
+                  {w?.wallValueQuote != null ? `${w.wallValueQuote.toFixed(2)} ${quote}` : '—'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Thanh khoản mua (Bid)</dt>
+                <dd className="font-mono text-slate-100 tabular-nums">
+                  {w?.bidQuote != null ? `${w.bidQuote.toFixed(2)} ${quote}` : '—'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Loại thanh khoản</dt>
+                <dd className="font-mono text-slate-200">
+                  {w?.oneSided === true ? 'Pool 1 phía (thuần tường)' : w?.oneSided === false ? 'Có thanh khoản 2 phía' : 'Chưa xác định'}
+                </dd>
+              </div>
+              {w?.authorities && (
+                <div className="flex justify-between">
+                  <dt className="text-slate-400">Quyền Mint / Freeze</dt>
+                  <dd className="font-mono text-slate-200">
+                    {w.authorities.mintRevoked ? 'Mint: Đã thu hồi' : 'Mint: Còn'} · {w.authorities.freezeRevoked ? 'Freeze: Đã thu hồi' : 'Freeze: Còn'}
+                  </dd>
+                </div>
+              )}
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Chủ position tường</dt>
+                <dd className="font-mono text-slate-200">
+                  {w?.owners ? `${w.owners.length} ví (${w.owners.map((o) => shortAddr(o.owner)).join(', ')})` : 'Chưa truy vết'}
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          <div>
+            <h3 className="text-sm font-semibold text-slate-200 mb-2.5">Thị trường & Dòng tiền</h3>
+            <dl className="space-y-2 text-xs border-t border-slate-800 pt-2.5">
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Vốn hóa (MC / FDV)</dt>
+                <dd className="font-mono text-slate-100 tabular-nums">{fmtUsd(m?.mc)}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Thanh khoản (LP)</dt>
+                <dd className="font-mono text-slate-100 tabular-nums">{fmtUsd(m?.liqUsd)}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Volume 1 giờ</dt>
+                <dd className="font-mono text-slate-100 tabular-nums">{fmtUsd(m?.vol1h)}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Tỷ lệ Mua/Bán 1h</dt>
+                <dd className="font-mono text-slate-100 tabular-nums">
+                  {m?.bs != null ? `${m.bs.toFixed(2)} (${m.buyers1h} buyers)` : '—'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Biến động 5p / 1h</dt>
+                <dd className="font-mono text-slate-100 tabular-nums">
+                  {m ? `${m.chg5m.toFixed(1)}% / ${m.chg1h.toFixed(1)}%` : '—'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Tuổi pool</dt>
+                <dd className="font-mono text-slate-100 tabular-nums">{fmtAgeMin(m?.ageMin)}</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+
+        {/* Reasons & Fails */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-slate-800 pt-4">
+          <div>
+            <h4 className="text-xs font-semibold text-emerald-400 mb-2">Điểm cộng đạt được</h4>
+            {signal.reasons && signal.reasons.length > 0 ? (
+              <ul className="space-y-1 text-xs text-slate-300">
+                {signal.reasons.map((r, i) => (
+                  <li key={i}>+ {r}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-xs text-slate-500">Không có ghi chú điểm cộng.</p>
+            )}
+          </div>
+          <div>
+            <h4 className="text-xs font-semibold text-rose-400 mb-2">Điểm trừ / Điều kiện chưa đạt</h4>
+            {signal.fails && signal.fails.length > 0 ? (
+              <ul className="space-y-1 text-xs text-rose-300">
+                {signal.fails.map((f, i) => (
+                  <li key={i}>× {f}</li>
+                ))}
+              </ul>
+            ) : signal.reason ? (
+              <p className="text-xs text-rose-300">× {signal.reason}</p>
+            ) : (
+              <p className="text-xs text-slate-400">Đạt tất cả bộ lọc an toàn & tường.</p>
+            )}
+          </div>
+        </div>
+
+        {/* External Links */}
+        <div className="flex flex-wrap items-center gap-3 border-t border-slate-800 pt-4 text-xs">
+          {w?.pool && (
+            <a
+              href={`https://www.geckoterminal.com/solana/pools/${w.pool}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 text-slate-200 hover:border-slate-500 transition-colors"
+            >
+              <span>GeckoTerminal</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
+          <a
+            href={`https://dexscreener.com/solana/${signal.mint}`}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 text-slate-200 hover:border-slate-500 transition-colors"
+          >
+            <span>DexScreener</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+          <a
+            href={`https://app.bubblemaps.io/sol/token/${signal.mint}`}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 text-slate-200 hover:border-slate-500 transition-colors"
+          >
+            <span>Bubblemaps</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+          <a
+            href={`https://rugcheck.xyz/tokens/${signal.mint}`}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 text-slate-200 hover:border-slate-500 transition-colors"
+          >
+            <span>RugCheck</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,191 @@
+export type SignalStatus =
+  | 'SIGNAL'
+  | 'WATCH'
+  | 'SKIP'
+  | 'WALL_EATEN'
+  | 'WALL_PULLED'
+  | 'STOP_ZONE'
+  | 'EXPIRED';
+
+export interface MarketMetrics {
+  liqUsd: number;
+  mc: number;
+  priceUsd: number;
+  ageMin: number | null;
+  vol1h: number;
+  bs: number;
+  buyers1h: number;
+  chg5m: number;
+  chg1h: number;
+  mainDex: string;
+}
+
+export interface BinBucket {
+  binId: number;
+  ratioPct: number;
+  price: number | null;
+  memePctSupply: number;
+  quoteAmount: number;
+  side: 'bid' | 'active' | 'wall';
+}
+
+export interface WallOwner {
+  owner: string;
+  positions: number;
+}
+
+export interface WallAnalysis {
+  pool: string;
+  memeIsX: boolean;
+  quoteSymbol: string | null;
+  binStep: number;
+  activeId: number;
+  activePrice: number | null;
+  frontPrice: number | null;
+  oneSided: boolean | null;
+  scanIncomplete: boolean;
+  coveredPct: number | null;
+  authorities?: {
+    mintRevoked: boolean;
+    freezeRevoked: boolean;
+  };
+  wallPct: number;
+  binCount: number;
+  frontRatio: number | null;
+  gapPct: number | null;
+  firstAnyRatio: number | null;
+  spanPct: number | null;
+  wallIdLo: number | null;
+  wallIdHi: number | null;
+  wallValueQuote: number | null;
+  bidQuote: number | null;
+  bidRatio: number | null;
+  owners?: WallOwner[] | null;
+  binProfile?: BinBucket[];
+}
+
+export interface TradePlan {
+  entryRef: number | null;
+  tpPrice: number | null;
+  slPrice: number | null;
+  tpPct: number | null;
+  slPct: number;
+  rr: number | null;
+}
+
+export interface WallSignalRecord {
+  mint: string;
+  symbol: string;
+  status: SignalStatus;
+  score: number;
+  reason?: string;
+  fails?: string[];
+  reasons?: string[];
+  market?: MarketMetrics;
+  wall?: WallAnalysis;
+  plan?: TradePlan | null;
+  at?: string;
+  firstSeen?: string;
+  updatedAt?: string;
+}
+
+export interface WatchItem {
+  mint: string;
+  symbol: string;
+  pool: string;
+  since: number;
+  entryPrice: number;
+  slPrice: number;
+  tpPct: number;
+  wallPct0: number;
+  flags: string[];
+}
+
+export interface WallEventRecord {
+  id?: number;
+  mint: string;
+  symbol: string;
+  type: string;
+  detail: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface CreditQuota {
+  dayKey: string;
+  monthKey: string;
+  today: number;
+  month: number;
+  rpcCallsToday: number;
+  gpaToday: number;
+  dailyBudget: number;
+  throttled: boolean;
+  exhausted: boolean;
+}
+
+export interface RuntimeFilterConfig {
+  dailyCreditBudget: number;
+  scanEverySec: number;
+  watchEverySec: number;
+  maxLookups: number;
+  minLiqUsd: number;
+  minMcUsd: number;
+  maxMcUsd: number;
+  minAgeMin: number;
+  maxAgeMin: number;
+  minVolH1: number;
+  minBs: number;
+  minChg5m: number;
+  minWallPct: number;
+  minGapPct: number;
+  maxGapPct: number;
+  tpBufferPct: number;
+  slPct: number;
+  minRr: number;
+  minScore: number;
+  requireKnownQuote: boolean;
+  requireNoFreeze: boolean;
+  requireNoMint: boolean;
+  traceOwner: boolean;
+}
+
+export interface DiscoverCandidate {
+  mint: string;
+  symbol: string;
+  poolAddress: string;
+  dex: string;
+  directMeteora: boolean;
+  isNewPool: boolean;
+  liqUsd: number;
+  mc: number;
+  vol1h: number;
+  chg5m: number;
+  ageMin: number | null;
+  bs: number;
+}
+
+export interface OverviewResponse {
+  ok: boolean;
+  uptimeSec: number;
+  scannerRunning: boolean;
+  scannerPaused: boolean;
+  lastScan: string | null;
+  lastError: string | null;
+  integrations: {
+    heliusRpc: boolean;
+    supabase: boolean;
+    telegram: boolean;
+    authProtected: boolean;
+    authenticated: boolean;
+  };
+  stats: {
+    scans: number;
+    lookups: number;
+    signals: number;
+    errors: number;
+  };
+  credits: CreditQuota;
+  config: RuntimeFilterConfig;
+  signals: WallSignalRecord[];
+  watching: WatchItem[];
+  events: WallEventRecord[];
+}

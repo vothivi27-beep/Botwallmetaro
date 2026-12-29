@@ -1,0 +1,184 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import {
+  ENV_CFG,
+  evaluateMint,
+  discoverLiveFeed,
+  getHealthPayload,
+  getOverviewPayload,
+  getSignalsPayload,
+  scanCycle,
+  setScannerPaused,
+  startBackgroundBotwall,
+  updateRuntimeConfig,
+} from './server/botwall.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+function sha256(val: string): Buffer {
+  return crypto.createHash('sha256').update(val).digest();
+}
+
+function isAuthorized(req: express.Request): boolean {
+  if (!ENV_CFG.checkKey) return true;
+  const headerKey =
+    (typeof req.headers['x-key'] === 'string' && req.headers['x-key']) ||
+    (typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7).trim()
+      : '');
+  if (!headerKey) return false;
+  return crypto.timingSafeEqual(sha256(headerKey), sha256(ENV_CFG.checkKey));
+}
+
+function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!isAuthorized(req)) {
+    res.status(401).json({ error: 'Cần khóa truy cập (x-key) hợp lệ.' });
+    return;
+  }
+  next();
+}
+
+async function createApp() {
+  const app = express();
+  const httpServer = http.createServer(app);
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '64kb' }));
+
+  // Keep /health compatible with Render Health Check & Cloudflare Worker cron
+  app.get('/health', (_req, res) => {
+    res.json(getHealthPayload());
+  });
+
+  // Legacy botwall endpoints (/check and /signals) preserved for Cloudflare Worker / scripts
+  app.get('/check', requireAuth, async (req, res) => {
+    const mint = String(req.query.mint || '').trim();
+    if (!MINT_RE.test(mint)) {
+      res.status(400).json({ error: 'Địa chỉ mint Solana không hợp lệ' });
+      return;
+    }
+    try {
+      const result = await evaluateMint(mint, { force: true });
+      res.json(result);
+    } catch (e: unknown) {
+      res.status(500).json({ error: (e as Error).message });
+    }
+  });
+
+  app.get('/signals', requireAuth, (_req, res) => {
+    res.json(getSignalsPayload());
+  });
+
+  // Webapp API routes
+  app.get('/api/overview', (req, res) => {
+    const authed = isAuthorized(req);
+    res.json(getOverviewPayload(authed));
+  });
+
+  app.post('/api/auth/verify', (req, res) => {
+    const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+    if (!ENV_CFG.checkKey) {
+      res.json({ ok: true, authProtected: false });
+      return;
+    }
+    const valid = key.length > 0 && crypto.timingSafeEqual(sha256(key), sha256(ENV_CFG.checkKey));
+    if (!valid) {
+      res.status(401).json({ ok: false, error: 'Khóa CHECK_KEY không đúng.' });
+      return;
+    }
+    res.json({ ok: true, authProtected: true });
+  });
+
+  app.get('/api/discover', async (req, res) => {
+    const refresh = req.query.refresh === '1';
+    try {
+      const items = await discoverLiveFeed(refresh);
+      res.json({ items });
+    } catch (e: unknown) {
+      res.status(502).json({ error: (e as Error).message, items: [] });
+    }
+  });
+
+  app.get('/api/check', requireAuth, async (req, res) => {
+    const mint = String(req.query.mint || '').trim();
+    if (!MINT_RE.test(mint)) {
+      res.status(400).json({ error: 'Địa chỉ mint Solana không hợp lệ (cần 32-44 ký tự Base58).' });
+      return;
+    }
+    try {
+      const result = await evaluateMint(mint, { force: true });
+      res.json(result);
+    } catch (e: unknown) {
+      res.status(500).json({ error: (e as Error).message });
+    }
+  });
+
+  app.post('/api/scan', requireAuth, async (_req, res) => {
+    try {
+      const summary = await scanCycle();
+      res.json({ ok: true, ...summary, overview: getOverviewPayload(true) });
+    } catch (e: unknown) {
+      res.status(400).json({ error: (e as Error).message });
+    }
+  });
+
+  app.post('/api/scanner/toggle', requireAuth, (req, res) => {
+    const paused = Boolean(req.body?.paused);
+    setScannerPaused(paused);
+    res.json({ ok: true, paused });
+  });
+
+  app.patch('/api/config', requireAuth, (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ error: 'Payload cấu hình không hợp lệ.' });
+      return;
+    }
+    const updated = updateRuntimeConfig(req.body as Record<string, unknown>);
+    res.json({ ok: true, config: updated });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer } = await import('vite');
+    const vite = await createServer({
+      server: {
+        middlewareMode: true,
+        hmr: { server: httpServer },
+        ws: { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  return httpServer;
+}
+
+const port = Number(process.env.PORT) || 3000;
+createApp()
+  .then((server) => {
+    server.listen(port, '0.0.0.0', () => {
+      console.log(`${new Date().toISOString()} Server listening on http://0.0.0.0:${port}`);
+    });
+    process.on('unhandledRejection', (e: unknown) => {
+      console.log(new Date().toISOString(), 'unhandledRejection:', (e as Error)?.message || e);
+    });
+    process.on('SIGTERM', () => {
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 3000).unref();
+    });
+    void startBackgroundBotwall();
+  })
+  .catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
