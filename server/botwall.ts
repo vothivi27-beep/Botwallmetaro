@@ -353,6 +353,8 @@ const state = {
   gtRawCache: { at: 0, throttled: false, pools: [] as ParsedGtPool[] },
   gtFeedCache: new Map<string, { at: number; pools: ParsedGtPool[] }>(),
   gtRotateIdx: 0,
+  meteoraRawCache: { at: 0, pools: [] as ParsedGtPool[] },
+  raydiumRawCache: { at: 0, pools: [] as ParsedGtPool[] },
   discoverRolling: new Map<string, { item: DiscoverCandidate; seenAt: number }>(),
   discoverCache: { at: 0, items: [] as DiscoverCandidate[] },
   lastScan: null as string | null,
@@ -1663,12 +1665,12 @@ function mergeTags(a?: DexPaidTags, b?: DexPaidTags): DexPaidTags {
   };
 }
 
-async function fetchDexScreenerDiscovery(): Promise<{
+async function fetchDexScreenerDiscovery(extraMints: string[] = []): Promise<{
   tags: Map<string, DexPaidTags>;
   pairsByMint: Map<string, DsPairRaw[]>;
 }> {
   const tags = new Map<string, DexPaidTags>();
-  const priorityMints: string[] = [];
+  const priorityMints: string[] = [...extraMints];
   const pushTag = (mint: unknown, patch: DexPaidTags) => {
     const m = String(mint || '').trim();
     if (!m) return;
@@ -1755,7 +1757,7 @@ async function fetchDexScreenerDiscovery(): Promise<{
     }
   }
 
-  const uniqueMints = [...new Set(priorityMints)].slice(0, 120);
+  const uniqueMints = [...new Set(priorityMints)].slice(0, 180);
   const batches: string[][] = [];
   for (let i = 0; i < uniqueMints.length; i += 30) {
     batches.push(uniqueMints.slice(i, i + 30));
@@ -1827,20 +1829,89 @@ async function fetchDexTokenSnapshot(mint: string): Promise<DexTokenSnapshot> {
 }
 
 // ─────────────────────────────── ĐÁNH GIÁ 1 MINT ─────────────────────────────
+function parseMeteoraDlmmPool(raw: unknown): ParsedGtPool | null {
+  const obj = (raw || {}) as Record<string, unknown>;
+  if (obj.is_blacklisted === true) return null;
+  const address = String(obj.address || '').trim();
+  if (!address) return null;
+  const txObj = (obj.token_x || {}) as Record<string, unknown>;
+  const tyObj = (obj.token_y || {}) as Record<string, unknown>;
+  const xAddr = String(txObj.address || '').trim();
+  const yAddr = String(tyObj.address || '').trim();
+  if (!xAddr || !yAddr) return null;
+
+  const xIsMeme = !STABLES.has(xAddr);
+  const yIsMeme = !STABLES.has(yAddr);
+  if (!xIsMeme && !yIsMeme) return null;
+
+  const memeToken = xIsMeme ? txObj : tyObj;
+  const quoteToken = xIsMeme ? tyObj : txObj;
+  const rawNameParts = String(obj.name || '').split(/[-/]/).map((s) => s.trim());
+  const memeSym = String(memeToken.symbol || '').trim() || rawNameParts[xIsMeme ? 0 : 1] || '';
+  const quoteSym =
+    String(quoteToken.symbol || '').trim() ||
+    QUOTES[String(quoteToken.address || '')]?.sym ||
+    rawNameParts[xIsMeme ? 1 : 0] ||
+    '';
+
+  const rawCreated = n(obj.created_at);
+  const createdAt = rawCreated > 0 ? (rawCreated < 1e12 ? rawCreated * 1000 : rawCreated) : null;
+  const vol = (obj.volume || {}) as Record<string, unknown>;
+
+  return {
+    address,
+    name: `${memeSym} / ${quoteSym}`,
+    dex: 'meteora-dlmm',
+    baseMint: xAddr,
+    quoteMint: yAddr,
+    createdAt,
+    liqUsd: n(obj.tvl),
+    mc: n(memeToken.market_cap),
+    priceUsd: n(memeToken.price) || n(obj.current_price),
+    vol: { m5: 0, h1: n(vol['1h']), h24: n(vol['24h']) },
+    chg: { m5: 0, h1: 0, h24: 0 },
+    tx: { m5: { buys: 0, sells: 0, buyers: 0, sellers: 0 }, h1: { buys: 0, sells: 0, buyers: 0, sellers: 0 } },
+  };
+}
+
+async function fetchMeteoraMintPools(mint: string): Promise<ParsedGtPool[]> {
+  try {
+    const res = (await fetchJson(
+      `https://dlmm.datapi.meteora.ag/pools?query=${encodeURIComponent(mint)}`,
+      {},
+      8000
+    )) as { data?: unknown[] };
+    const list = Array.isArray(res?.data) ? res.data : [];
+    return list
+      .map(parseMeteoraDlmmPool)
+      .filter((p): p is ParsedGtPool => Boolean(p && (p.baseMint === mint || p.quoteMint === mint)));
+  } catch (e: unknown) {
+    log(`meteora query ${mint.slice(0, 6)}… lỗi:`, (e as Error).message);
+    return [];
+  }
+}
+
 export async function evaluateMint(mint: string, { force = false } = {}): Promise<WallSignalRecord> {
   const isWallCandidateDex = (dex: string) =>
     isDlmmDex(dex) || (runtimeCfg.enableRaydiumClmm && /^raydium(-clmm)?$/i.test(dex));
 
   const dsSnap = await fetchDexTokenSnapshot(mint).catch(() => ({ tags: {}, pools: [], at: Date.now() }));
   const dsHasWallCand = dsSnap.pools.some((p) => isWallCandidateDex(p.dex));
-  const gtRes =
-    force || !dsHasWallCand || dsSnap.pools.length < 2
-      ? await gt(`/networks/solana/tokens/${mint}/pools?page=1`).catch(() => ({ data: [] }))
-      : { data: [] };
+  const metPools =
+    force || !dsHasWallCand
+      ? await fetchMeteoraMintPools(mint)
+      : [];
+  const needGtFallback =
+    force ||
+    (!dsHasWallCand && metPools.length === 0) ||
+    (!dsHasWallCand && runtimeCfg.enableRaydiumClmm && dsSnap.pools.length < 2);
+  const gtRes = needGtFallback
+    ? await gt(`/networks/solana/tokens/${mint}/pools?page=1`).catch(() => ({ data: [] }))
+    : { data: [] };
 
   const gtPools = (gtRes?.data ?? []).map(parseGtPool).filter((p) => p.address);
   const byAddr = new Map<string, ParsedGtPool>();
-  for (const p of [...gtPools, ...dsSnap.pools]) {
+  for (const p of [...gtPools, ...metPools, ...dsSnap.pools]) {
     if (!p.address) continue;
     const prev = byAddr.get(p.address);
     if (!prev) {
@@ -1878,7 +1949,7 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
   if (!main) return { mint, symbol: mint.slice(0, 6), score: 0, status: 'SKIP', reason: 'không có pool phù hợp' };
 
   const created = pools.map((p) => p.createdAt).filter((x): x is number => Boolean(x));
-  const ageMin = created.length ? (Date.now() - Math.min(...created)) / 60000 : null;
+  const ageMin = created.length ? Math.max(0, (Date.now() - Math.min(...created)) / 60000) : null;
   const h1 = main.tx.h1;
   const pumpGraduated =
     mint.endsWith('pump') && !/^pumpfun$/i.test(main.dex) && main.mc >= Math.min(runtimeCfg.minMcUsd, 40000);
@@ -1905,7 +1976,8 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
       { gapPct: 0, frontRatio: 1, wallPct: 99, oneSided: true, activePrice: 1, scanIncomplete: false },
       { ...runtimeCfg, minGapPct: -1e9, maxGapPct: 1e9, minRr: -1e9 }
     );
-    const marketFails = quick.fails.filter((f) => /LP|MC|tuổi|volume|B\/S|giá 5p/.test(f));
+    // Chỉ chặn trước RPC khi LP / MC / tuổi / Vol 1h không đạt; không chặn sớm theo B/S hay giá 5p vì nhịp xả hồi chính là lúc tạo Gap!
+    const marketFails = quick.fails.filter((f) => /LP|MC|tuổi|volume/.test(f));
     if (marketFails.length) {
       return { mint, symbol, score: 0, status: 'SKIP', reason: marketFails.join('; '), fails: marketFails, market };
     }
@@ -2043,6 +2115,92 @@ function passDiscoveryBounds(mc: number, liqUsd: number, ageMin: number | null, 
   return true;
 }
 
+async function fetchMeteoraDlmmDiscovery(forceRefresh = false): Promise<ParsedGtPool[]> {
+  if (!forceRefresh && state.meteoraRawCache.pools.length > 0 && Date.now() - state.meteoraRawCache.at < 45000) {
+    return state.meteoraRawCache.pools;
+  }
+  const [newRes, volRes] = await Promise.allSettled([
+    fetchJson(
+      'https://dlmm.datapi.meteora.ag/pools?page=1&page_size=60&sort_by=pool_created_at:desc&filter_by=tvl>=200',
+      {},
+      10000
+    ),
+    fetchJson(
+      'https://dlmm.datapi.meteora.ag/pools?page=1&page_size=60&sort_by=volume_1h:desc&filter_by=tvl>=200',
+      {},
+      10000
+    ),
+  ]);
+  const byAddr = new Map<string, ParsedGtPool>();
+  for (const r of [newRes, volRes]) {
+    if (r.status !== 'fulfilled' || !r.value || typeof r.value !== 'object') continue;
+    const rows = (r.value as { data?: unknown[] }).data ?? [];
+    for (const raw of rows) {
+      const p = parseMeteoraDlmmPool(raw);
+      if (p && !byAddr.has(p.address)) byAddr.set(p.address, p);
+    }
+  }
+  const pools = [...byAddr.values()];
+  if (pools.length > 0) {
+    state.meteoraRawCache = { at: Date.now(), pools };
+  }
+  return pools;
+}
+
+async function fetchRaydiumClmmDiscovery(forceRefresh = false): Promise<ParsedGtPool[]> {
+  if (!runtimeCfg.enableRaydiumClmm) return [];
+  if (!forceRefresh && state.raydiumRawCache.pools.length > 0 && Date.now() - state.raydiumRawCache.at < 45000) {
+    return state.raydiumRawCache.pools;
+  }
+  try {
+    const res = (await fetchJson(
+      'https://api-v3.raydium.io/pools/info/list?poolType=concentrated&poolSortField=volume24h&sortType=desc&pageSize=50&page=1',
+      {},
+      10000
+    )) as { data?: { data?: Array<Record<string, unknown>> } };
+    const rows = res?.data?.data ?? [];
+    const pools: ParsedGtPool[] = [];
+    for (const item of rows) {
+      const address = String(item.id || '').trim();
+      if (!address) continue;
+      const mintA = (item.mintA || {}) as Record<string, unknown>;
+      const mintB = (item.mintB || {}) as Record<string, unknown>;
+      const aAddr = String(mintA.address || '').trim();
+      const bAddr = String(mintB.address || '').trim();
+      if (!aAddr || !bAddr) continue;
+      const aIsMeme = !STABLES.has(aAddr);
+      const bIsMeme = !STABLES.has(bAddr);
+      if (!aIsMeme && !bIsMeme) continue;
+      const memeMint = aIsMeme ? mintA : mintB;
+      const quoteMint = aIsMeme ? mintB : mintA;
+      const memeSym = String(memeMint.symbol || '').trim();
+      const quoteSym = String(quoteMint.symbol || '').trim() || QUOTES[String(quoteMint.address || '')]?.sym || '';
+      const day = (item.day || {}) as Record<string, unknown>;
+      pools.push({
+        address,
+        name: `${memeSym} / ${quoteSym}`,
+        dex: 'raydium-clmm',
+        baseMint: aAddr,
+        quoteMint: bAddr,
+        createdAt: null,
+        liqUsd: n(item.tvl),
+        mc: 0,
+        priceUsd: n(item.price),
+        vol: { m5: 0, h1: 0, h24: n(day.volume) },
+        chg: { m5: 0, h1: 0, h24: 0 },
+        tx: { m5: { buys: 0, sells: 0, buyers: 0, sellers: 0 }, h1: { buys: 0, sells: 0, buyers: 0, sellers: 0 } },
+      });
+    }
+    if (pools.length > 0) {
+      state.raydiumRawCache = { at: Date.now(), pools };
+    }
+    return pools;
+  } catch (e: unknown) {
+    log('raydium v3 lỗi:', (e as Error).message);
+    return state.raydiumRawCache.pools;
+  }
+}
+
 async function fetchGtDiscoveryPools(forceRefresh = false): Promise<ParsedGtPool[]> {
   const throttled = isThrottled();
   if (
@@ -2054,29 +2212,23 @@ async function fetchGtDiscoveryPools(forceRefresh = false): Promise<ParsedGtPool
     return state.gtRawCache.pools;
   }
 
-  const coreFeeds = throttled
-    ? [
-        '/networks/solana/dexes/meteora/pools?page=1',
-        '/networks/solana/dexes/raydium-clmm/pools?page=1',
-        '/networks/solana/dexes/pumpswap/pools?page=1',
-      ]
-    : [
-        '/networks/solana/dexes/meteora/pools?page=1',
-        '/networks/solana/dexes/raydium-clmm/pools?page=1',
-        '/networks/solana/dexes/pumpswap/pools?page=1',
-        '/networks/solana/trending_pools?page=1',
-        '/networks/solana/new_pools?page=1',
-      ];
+  // Meteora DLMM & Raydium CLMM đã cào trực tiếp qua API chính chủ (không bị 429),
+  // nên giữ GT ở mức tối đa 4 call/chu kỳ để không chạm giới hạn 429 của GeckoTerminal.
+  const coreFeeds = [
+    '/networks/solana/dexes/pumpswap/pools?page=1',
+    '/networks/solana/trending_pools?page=1',
+  ];
 
   const secondaryPool = [
     '/networks/solana/dexes/meteora-dbc/pools?page=1',
     '/networks/solana/dexes/meteora-damm-v2/pools?page=1',
     '/networks/solana/dexes/raydium-launchlab/pools?page=1',
-    '/networks/solana/dexes/raydium/pools?page=1',
-    '/networks/solana/dexes/meteora/pools?page=2',
-    '/networks/solana/dexes/raydium-clmm/pools?page=2',
+    '/networks/solana/new_pools?page=1',
     '/networks/solana/dexes/pumpswap/pools?page=2',
+    '/networks/solana/dexes/meteora/pools?page=1',
+    '/networks/solana/dexes/raydium-clmm/pools?page=1',
     '/networks/solana/trending_pools?page=2',
+    '/networks/solana/dexes/raydium/pools?page=1',
   ];
 
   const rotateCount = throttled ? 0 : 2;
@@ -2105,7 +2257,7 @@ async function fetchGtDiscoveryPools(forceRefresh = false): Promise<ParsedGtPool
     }
   }
 
-  const secCutoff = Date.now() - 10 * 60000;
+  const secCutoff = Date.now() - 15 * 60000;
   for (const f of secondaryPool) {
     if (fetchedSet.has(f)) continue;
     const cached = state.gtFeedCache.get(f);
@@ -2120,12 +2272,30 @@ async function fetchGtDiscoveryPools(forceRefresh = false): Promise<ParsedGtPool
   return parsed;
 }
 
+function collectDirectWallMintsForEnrichment(pools: ParsedGtPool[]): string[] {
+  const out: string[] = [];
+  for (const p of pools) {
+    const m = memeMintOf(p);
+    if (!m) continue;
+    if (p.mc === 0 || (p.mc >= runtimeCfg.minMcUsd * 0.5 && p.mc <= runtimeCfg.maxMcUsd * 1.5)) {
+      out.push(m);
+    }
+  }
+  return out;
+}
+
 export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCandidate[]> {
   if (!forceRefresh && Date.now() - state.discoverCache.at < 45000 && state.discoverCache.items.length > 0) {
     return state.discoverCache.items;
   }
 
-  const dsPromise = fetchDexScreenerDiscovery().catch(() => ({
+  const [meteoraPools, raydiumPools] = await Promise.all([
+    fetchMeteoraDlmmDiscovery(forceRefresh).catch(() => []),
+    fetchRaydiumClmmDiscovery(forceRefresh).catch(() => []),
+  ]);
+  const enrichMints = collectDirectWallMintsForEnrichment([...meteoraPools, ...raydiumPools]);
+
+  const dsPromise = fetchDexScreenerDiscovery(enrichMints).catch(() => ({
     tags: new Map<string, DexPaidTags>(),
     pairsByMint: new Map<string, DsPairRaw[]>(),
   }));
@@ -2140,11 +2310,23 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
   ) => {
     const mint = memeMintOf(p);
     if (!mint || !p.address) return;
-    const ageMin = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
-    if (!passDiscoveryBounds(p.mc, p.liqUsd, ageMin, false)) return;
-
+    const ageMin = p.createdAt ? Math.max(0, (Date.now() - p.createdAt) / 60000) : null;
     const directMeteora = isDlmmDex(p.dex);
     const hasRaydiumClmm = isClmmDex(p.dex);
+    const prev = byMint.get(mint);
+
+    if (directMeteora || hasRaydiumClmm) {
+      if (p.mc > 0) {
+        if (p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd) return;
+      } else if (!prev) {
+        return;
+      }
+      if (p.liqUsd < 200) return;
+      if (ageMin != null && ageMin > Math.max(runtimeCfg.maxAgeMin, 10080)) return;
+    } else {
+      if (!passDiscoveryBounds(p.mc, p.liqUsd, ageMin, false)) return;
+    }
+
     const isNewPool = (directMeteora || hasRaydiumClmm) && !state.seenPools.has(p.address);
     const h1 = p.tx.h1;
     const bs = h1.sells > 0 ? Math.min(5, h1.buys / h1.sells) : h1.buys > 0 ? 3 : 0;
@@ -2152,7 +2334,6 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
     const pumpGraduated = mint.endsWith('pump') && !/^pumpfun$/i.test(p.dex);
     const mergedTags = mergeTags(dsTags, { pumpGraduated });
 
-    const prev = byMint.get(mint);
     const betterWallDex =
       (directMeteora && !prev?.directMeteora) ||
       (hasRaydiumClmm && !prev?.hasRaydiumClmm && !prev?.directMeteora);
@@ -2162,7 +2343,7 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
     if (!prev || betterWallDex || p.vol.h1 > prev.vol1h) {
       byMint.set(mint, {
         mint,
-        symbol,
+        symbol: symbol || prev?.symbol || mint.slice(0, 6),
         poolAddress: p.address,
         dex: p.dex || 'unknown',
         source: nextSource,
@@ -2172,9 +2353,9 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
         liqUsd: Math.max(prev?.liqUsd || 0, p.liqUsd),
         mc: Math.max(prev?.mc || 0, p.mc),
         vol1h: Math.max(prev?.vol1h || 0, p.vol.h1),
-        chg5m: p.chg.m5,
-        ageMin,
-        bs,
+        chg5m: p.chg.m5 || prev?.chg5m || 0,
+        ageMin: ageMin ?? prev?.ageMin ?? null,
+        bs: bs || prev?.bs || 0,
         ...mergeTags(prev, mergedTags),
       });
     } else {
@@ -2201,12 +2382,18 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
       upsertCandidate(dsPairToPool(raw), 'dexscreener', ds.tags.get(mint));
     }
   }
+  for (const p of [...meteoraPools, ...raydiumPools]) {
+    const mint = memeMintOf(p);
+    upsertCandidate(p, 'geckoterminal', mint ? ds.tags.get(mint) : undefined);
+  }
 
   const now = Date.now();
-  // Filter out dead tokens (Vol 1h < $300) and record capture hits for meaningful changes/first-sees
+  const minFeedLiq = Math.min(5000, runtimeCfg.minLiqUsd);
+  // Filter out dead tokens (Vol 1h < $300 or micro-LP < $5K without liquid main pool) and record capture hits
   const freshActive: DiscoverCandidate[] = [];
   for (const item of byMint.values()) {
     if (item.vol1h < MIN_DISCOVER_VOL_H1) continue;
+    if (item.liqUsd < minFeedLiq) continue;
     freshActive.push(item);
     state.discoverRolling.set(item.mint, { item, seenAt: now });
     recordCaptureHit(
@@ -2257,7 +2444,13 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
 }
 
 async function discoverForScan() {
-  const dsPromise = fetchDexScreenerDiscovery().catch(() => ({
+  const [meteoraPools, raydiumPools] = await Promise.all([
+    fetchMeteoraDlmmDiscovery(false).catch(() => []),
+    fetchRaydiumClmmDiscovery(false).catch(() => []),
+  ]);
+  const enrichMints = collectDirectWallMintsForEnrichment([...meteoraPools, ...raydiumPools]);
+
+  const dsPromise = fetchDexScreenerDiscovery(enrichMints).catch(() => ({
     tags: new Map<string, DexPaidTags>(),
     pairsByMint: new Map<string, DsPairRaw[]>(),
   }));
@@ -2284,11 +2477,16 @@ async function discoverForScan() {
   const considerPool = (p: ParsedGtPool, dsTags?: DexPaidTags) => {
     const mint = memeMintOf(p);
     if (!mint || !p.address) return;
-    const age = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
+    const age = p.createdAt ? Math.max(0, (Date.now() - p.createdAt) / 60000) : null;
     const direct = isDlmmDex(p.dex);
     const clmm = isClmmDex(p.dex);
+    const existing = cands.get(mint);
     if (direct || clmm) {
-      if (!p.mc || p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd) return;
+      if (p.mc > 0) {
+        if (p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd) return;
+      } else if (!existing) {
+        return;
+      }
       if (p.liqUsd < 200) return;
       if (age != null && (age < runtimeCfg.minAgeMin || age > runtimeCfg.maxAgeMin)) return;
     } else {
@@ -2303,7 +2501,7 @@ async function discoverForScan() {
     const isNewPool = (direct || clmm) && !state.seenPools.has(p.address);
     if (direct || clmm) state.seenPools.add(p.address);
 
-    const prev = cands.get(mint) || {
+    const prev = existing || {
       mint,
       symbol,
       mc: p.mc,
@@ -2336,6 +2534,10 @@ async function discoverForScan() {
     for (const raw of pairs) {
       considerPool(dsPairToPool(raw), ds.tags.get(mint));
     }
+  }
+  for (const p of [...meteoraPools, ...raydiumPools]) {
+    const mint = memeMintOf(p);
+    considerPool(p, mint ? ds.tags.get(mint) : undefined);
   }
 
   const now = Date.now();
@@ -2471,7 +2673,7 @@ export async function scanCycle(): Promise<{ scanned: number; candidates: number
     state.lastScan = new Date().toISOString();
     state.lastError = null;
     const cap = isThrottled() ? Math.max(2, Math.floor(runtimeCfg.maxLookups / 2)) : runtimeCfg.maxLookups;
-    const maxInspect = isThrottled() ? cap : cap + 6;
+    const maxInspect = isThrottled() ? cap : cap + 15;
     log(`scan: ${cands.length} ứng viên (tối đa ${cap} RPC / ${maxInspect} kiểm tra · credits ${state.credits.today}/${runtimeCfg.dailyCreditBudget})`);
 
     let rpcDone = 0;

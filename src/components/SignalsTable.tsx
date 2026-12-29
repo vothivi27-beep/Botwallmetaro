@@ -802,7 +802,7 @@ export function SignalsTable({
                 Nguồn Solana trực tiếp
               </h2>
               <p className="text-xs text-slate-400 mt-0.5 truncate sm:whitespace-normal">
-                PumpSwap · Meteora (DLMM, DBC, DAMM v2) · Raydium (CLMM, LaunchLab) · DexScreener · Vol 1h ≥ $300.
+                Meteora (DLMM API, DBC, DAMM v2) · Raydium (CLMM v3, LaunchLab) · PumpSwap · DexScreener · Vol 1h ≥ $300.
               </p>
             </div>
             <button
