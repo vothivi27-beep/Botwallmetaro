@@ -334,6 +334,7 @@ interface CaptureStatInternal {
 
 const state = {
   seen: new Map<string, number>(),
+  seenNoWall: new Map<string, number>(),
   seenPools: new Set<string>(),
   alerted: new Map<string, number>(),
   watch: new Map<string, InternalWatchItem>(),
@@ -638,6 +639,7 @@ function buildCaptureStatsPayload(): CaptureStatsPayload {
 
 function pruneState() {
   pruneMap(state.seen, 2000, 6 * 3600000, (ts) => ts);
+  pruneMap(state.seenNoWall, 2000, 6 * 3600000, (ts) => ts);
   pruneMap(state.alerted, 1000, 24 * 3600000, (ts) => ts);
   pruneMap(state.latest, 300, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
   pruneMap(state.gapSaved, 500, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
@@ -1627,7 +1629,9 @@ function dsPairToPool(p: DsPairRaw): ParsedGtPool {
   } else if (baseDex === 'meteora') {
     if (labelStr.includes('dlmm')) dex = 'meteora-dlmm';
     else if (labelStr.includes('dbc')) dex = 'meteora-dbc';
-    else if (labelStr.includes('damm') || labelStr.includes('dynamic')) dex = 'meteora-damm-v2';
+    else if (labelStr.includes('damm') || labelStr.includes('dynamic') || labelStr.includes('dyn')) {
+      dex = 'meteora-damm-v2';
+    }
   }
   const buys = n(p.txns?.h1?.buys);
   const sells = n(p.txns?.h1?.sells);
@@ -1779,7 +1783,7 @@ async function fetchDexTokenSnapshot(mint: string): Promise<DexTokenSnapshot> {
   const pools: ParsedGtPool[] = [];
 
   const [pairsRes, ordersRes] = await Promise.allSettled([
-    fetchJson(`https://api.dexscreener.com/tokens/v1/solana/${mint}`, {}, 10000),
+    fetchJson(`https://api.dexscreener.com/token-pairs/v1/solana/${mint}`, {}, 10000),
     fetchJson(`https://api.dexscreener.com/orders/v1/solana/${mint}`, {}, 10000),
   ]);
 
@@ -1823,10 +1827,15 @@ async function fetchDexTokenSnapshot(mint: string): Promise<DexTokenSnapshot> {
 
 // ─────────────────────────────── ĐÁNH GIÁ 1 MINT ─────────────────────────────
 export async function evaluateMint(mint: string, { force = false } = {}): Promise<WallSignalRecord> {
-  const [gtRes, dsSnap] = await Promise.all([
-    gt(`/networks/solana/tokens/${mint}/pools?page=1`).catch(() => ({ data: [] })),
-    fetchDexTokenSnapshot(mint).catch(() => ({ tags: {}, pools: [], at: Date.now() })),
-  ]);
+  const isWallCandidateDex = (dex: string) =>
+    isDlmmDex(dex) || (runtimeCfg.enableRaydiumClmm && /^raydium(-clmm)?$/i.test(dex));
+
+  const dsSnap = await fetchDexTokenSnapshot(mint).catch(() => ({ tags: {}, pools: [], at: Date.now() }));
+  const dsHasWallCand = dsSnap.pools.some((p) => isWallCandidateDex(p.dex));
+  const gtRes =
+    force || !dsHasWallCand || dsSnap.pools.length < 2
+      ? await gt(`/networks/solana/tokens/${mint}/pools?page=1`).catch(() => ({ data: [] }))
+      : { data: [] };
 
   const gtPools = (gtRes?.data ?? []).map(parseGtPool).filter((p) => p.address);
   const byAddr = new Map<string, ParsedGtPool>();
@@ -1901,9 +1910,14 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
     }
   }
 
-  const isWallCandidateDex = (dex: string) =>
-    isDlmmDex(dex) || (runtimeCfg.enableRaydiumClmm && /^raydium(-clmm)?$/i.test(dex));
-  const cand = pools.filter((p) => isWallCandidateDex(p.dex)).map((p) => p.address);
+  const cand = pools
+    .filter((p) => isWallCandidateDex(p.dex))
+    .sort((a, b) => {
+      const aKnown = Number(Boolean(QUOTES[a.quoteMint] || QUOTES[a.baseMint]));
+      const bKnown = Number(Boolean(QUOTES[b.quoteMint] || QUOTES[b.baseMint]));
+      return bKnown - aKnown || b.liqUsd - a.liqUsd;
+    })
+    .map((p) => p.address);
   cand.forEach((a) => state.seenPools.add(a));
   if (!cand.length) {
     return {
@@ -1936,8 +1950,8 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
   }
 
   const { dlmmPools: allDlmm, clmmPools: allClmm } = await filterWallPools(cand);
-  const dlmmPools = allDlmm.slice(0, 2);
-  const clmmPools = runtimeCfg.enableRaydiumClmm ? allClmm.slice(0, 2) : [];
+  const dlmmPools = allDlmm.slice(0, 4);
+  const clmmPools = runtimeCfg.enableRaydiumClmm ? allClmm.slice(0, 3) : [];
   if (!dlmmPools.length && !clmmPools.length) {
     const missMsg = runtimeCfg.enableRaydiumClmm
       ? 'chưa có pool Meteora DLMM hoặc Raydium CLMM'
@@ -2341,7 +2355,12 @@ async function discoverForScan() {
         if (!hasDex) return false;
       }
       if (runtimeCfg.onlyPumpGraduated && !c.tags.pumpGraduated) return false;
-      return c.isNewPool || now - (state.seen.get(c.mint) || 0) > ENV_CFG.recheckMin * 60000;
+      if (c.isNewPool) return true;
+      const seenRpcAt = state.seen.get(c.mint) || 0;
+      const seenNoWallAt = state.seenNoWall.get(c.mint) || 0;
+      if (seenRpcAt > 0 && now - seenRpcAt <= ENV_CFG.recheckMin * 60000) return false;
+      if (seenNoWallAt > 0 && now - seenNoWallAt <= 10 * 60000) return false;
+      return true;
     })
     .sort((a, b) => {
       const wallA = a.direct ? 2 : a.clmm ? 1 : 0;
@@ -2458,8 +2477,11 @@ export async function scanCycle(): Promise<{ scanned: number; candidates: number
         if (usedRpc) {
           rpcDone++;
           state.stats.lookups++;
+          state.seen.set(c.mint, Date.now());
+          state.seenNoWall.delete(c.mint);
+        } else {
+          state.seenNoWall.set(c.mint, Date.now());
         }
-        state.seen.set(c.mint, Date.now());
         state.recentEvaluations = [
           {
             mint: r.mint,
