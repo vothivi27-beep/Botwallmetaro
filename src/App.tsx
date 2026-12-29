@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Eye, Radar, Search, SlidersHorizontal } from 'lucide-react';
+import { BarChart3, Eye, Radar, Search, SlidersHorizontal } from 'lucide-react';
+import { CaptureStatsPanel } from './components/CaptureStatsPanel';
 import { InfraSetupPanel } from './components/InfraSetupPanel';
 import { MintInspector } from './components/MintInspector';
 import { SignalDetailModal } from './components/SignalDetailModal';
@@ -13,7 +14,7 @@ import type {
 } from './types/wall';
 import { fmtRelativeTime } from './utils/format';
 
-type TabKey = 'signals' | 'inspector' | 'watcher' | 'infra';
+type TabKey = 'signals' | 'stats' | 'inspector' | 'watcher' | 'infra';
 
 export default function App() {
   const [tab, setTab] = useState<TabKey>('signals');
@@ -61,12 +62,13 @@ export default function App() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as { items?: DiscoverCandidate[] };
       setDiscoverItems(Array.isArray(data.items) ? data.items : []);
+      void fetchOverview();
     } catch {
       // keep existing discover list on transient errors
     } finally {
       setDiscoverLoading(false);
     }
-  }, []);
+  }, [fetchOverview]);
 
   useEffect(() => {
     void fetchOverview();
@@ -221,6 +223,7 @@ export default function App() {
             {(
               [
                 ['signals', 'Bảng tín hiệu'],
+                ['stats', 'Thống kê đẩy'],
                 ['inspector', 'Kiểm tra CA'],
                 ['watcher', 'Theo dõi & Nhật ký'],
                 ['infra', 'Hạ tầng & Bộ lọc'],
@@ -433,6 +436,15 @@ export default function App() {
               />
             )}
 
+            {tab === 'stats' && overview && (
+              <CaptureStatsPanel
+                stats={overview.captureStats}
+                onInspectMint={openInspectorForMint}
+                onRefresh={() => void fetchDiscover(true)}
+                refreshing={discoverLoading}
+              />
+            )}
+
             {tab === 'inspector' && overview && (
               <MintInspector
                 initialMint={inspectTargetMint}
@@ -469,10 +481,11 @@ export default function App() {
         aria-label="Điều hướng chính"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#090d16]/95 backdrop-blur-md border-t border-slate-800/90 pb-safe"
       >
-        <div className="grid grid-cols-4 h-14 items-center">
+        <div className="grid grid-cols-5 h-14 items-center">
           {(
             [
               ['signals', 'Tín hiệu', Radar],
+              ['stats', 'Thống kê', BarChart3],
               ['inspector', 'Kiểm tra', Search],
               ['watcher', 'Theo dõi', Eye],
               ['infra', 'Cài đặt', SlidersHorizontal],

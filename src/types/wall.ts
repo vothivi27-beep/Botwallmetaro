@@ -195,6 +195,37 @@ export interface RecentEvaluation extends DexPaidTags {
   at: string;
 }
 
+export interface CaptureStatRecord {
+  mint: string;
+  symbol: string;
+  mc: number;
+  liqUsd: number;
+  vol1h: number;
+  dex: string;
+  ageMin: number | null;
+  lastAt: string;
+  count5m: number;
+  count1h: number;
+  count6h: number;
+  count24h: number;
+}
+
+export interface CaptureWindowSummary {
+  cas: number;
+  pushes: number;
+}
+
+export interface CaptureStatsPayload {
+  windows: {
+    m5: CaptureWindowSummary;
+    h1: CaptureWindowSummary;
+    h6: CaptureWindowSummary;
+    h24: CaptureWindowSummary;
+  };
+  totalTracked: number;
+  items: CaptureStatRecord[];
+}
+
 export interface OverviewResponse {
   ok: boolean;
   uptimeSec: number;
@@ -222,4 +253,5 @@ export interface OverviewResponse {
   events: WallEventRecord[];
   recentEvaluations?: RecentEvaluation[];
   gapSaved?: WallSignalRecord[];
+  captureStats?: CaptureStatsPayload;
 }

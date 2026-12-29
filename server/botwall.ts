@@ -9,6 +9,8 @@ import {
 } from '@solana/kit';
 import type {
   BinBucket,
+  CaptureStatRecord,
+  CaptureStatsPayload,
   DexPaidTags,
   DiscoverCandidate,
   MarketMetrics,
@@ -215,7 +217,7 @@ async function fetchJson(url: string, opts: RequestInit = {}, timeoutMs = 15000)
 // ─────────────────────────────── GECKOTERMINAL ───────────────────────────────
 let gtNext = 0;
 async function gt(path: string): Promise<{ data?: unknown[] }> {
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 2; i++) {
     const slot = Math.max(Date.now(), gtNext);
     gtNext = slot + ENV_CFG.gtGapMs;
     if (slot > Date.now()) await sleep(slot - Date.now());
@@ -226,7 +228,7 @@ async function gt(path: string): Promise<{ data?: unknown[] }> {
     } catch (e: unknown) {
       const status = (e as { status?: number }).status;
       if (status === 429 || (status != null && status >= 500 && status < 600)) {
-        gtNext = Date.now() + 6000 * (i + 1);
+        gtNext = Date.now() + 2500 * (i + 1);
         continue;
       }
       throw e;
@@ -309,6 +311,20 @@ interface DexTokenSnapshot {
 }
 
 const GAP_SAVE_TTL_MS = 3 * 24 * 3600000;
+const CAPTURE_STATS_TTL_MS = 24 * 3600000;
+const MIN_DISCOVER_VOL_H1 = 300;
+
+interface CaptureStatInternal {
+  mint: string;
+  symbol: string;
+  mc: number;
+  liqUsd: number;
+  vol1h: number;
+  dex: string;
+  ageMin: number | null;
+  hits: number[];
+  lastAt: number;
+}
 
 const state = {
   seen: new Map<string, number>(),
@@ -317,6 +333,7 @@ const state = {
   watch: new Map<string, InternalWatchItem>(),
   latest: new Map<string, WallSignalRecord>(),
   gapSaved: new Map<string, WallSignalRecord>(),
+  captureStats: new Map<string, CaptureStatInternal>(),
   events: [] as WallEventRecord[],
   recentEvaluations: [] as RecentEvaluation[],
   mintCache: new Map<
@@ -326,6 +343,8 @@ const state = {
   poolCache: new Map<string, { pool: unknown; at: number }>(),
   dexTagCache: { at: 0, tags: new Map<string, DexPaidTags>() },
   dexTokenCache: new Map<string, DexTokenSnapshot>(),
+  gtRawCache: { at: 0, throttled: false, pools: [] as ParsedGtPool[] },
+  discoverRolling: new Map<string, { item: DiscoverCandidate; seenAt: number }>(),
   discoverCache: { at: 0, items: [] as DiscoverCandidate[] },
   lastScan: null as string | null,
   lastError: null as string | null,
@@ -446,11 +465,131 @@ function pruneMap<K, V>(map: Map<K, V>, maxSize: number, ttlMs: number, tsOf: (v
   }
 }
 
+function recordCaptureHit(
+  c: {
+    mint: string;
+    symbol: string;
+    mc: number;
+    liqUsd: number;
+    vol1h: number;
+    dex: string;
+    ageMin: number | null;
+  },
+  hitAt = Date.now(),
+  minIntervalMs = 90000
+) {
+  if (!c.mint || c.vol1h < MIN_DISCOVER_VOL_H1) return;
+  const cutoff24h = Date.now() - CAPTURE_STATS_TTL_MS;
+  if (hitAt < cutoff24h) return;
+
+  const existing = state.captureStats.get(c.mint);
+  if (!existing) {
+    state.captureStats.set(c.mint, {
+      mint: c.mint,
+      symbol: c.symbol || c.mint.slice(0, 6),
+      mc: c.mc,
+      liqUsd: c.liqUsd,
+      vol1h: c.vol1h,
+      dex: c.dex,
+      ageMin: c.ageMin,
+      hits: [hitAt],
+      lastAt: hitAt,
+    });
+    return;
+  }
+
+  existing.symbol = c.symbol || existing.symbol;
+  if (c.mc > 0) existing.mc = c.mc;
+  if (c.liqUsd > 0) existing.liqUsd = c.liqUsd;
+  if (c.vol1h > 0) existing.vol1h = c.vol1h;
+  if (c.dex) existing.dex = c.dex;
+  if (c.ageMin != null) existing.ageMin = c.ageMin;
+  existing.hits = existing.hits.filter((ts) => ts >= cutoff24h);
+  const prevHit = existing.hits[existing.hits.length - 1] ?? 0;
+  if (!prevHit || hitAt - prevHit >= minIntervalMs) {
+    existing.hits.push(hitAt);
+    existing.lastAt = Math.max(existing.lastAt, hitAt);
+  }
+}
+
+function buildCaptureStatsPayload(): CaptureStatsPayload {
+  const now = Date.now();
+  const c5m = now - 5 * 60000;
+  const c1h = now - 3600000;
+  const c6h = now - 6 * 3600000;
+  const c24h = now - CAPTURE_STATS_TTL_MS;
+
+  const windows = {
+    m5: { cas: 0, pushes: 0 },
+    h1: { cas: 0, pushes: 0 },
+    h6: { cas: 0, pushes: 0 },
+    h24: { cas: 0, pushes: 0 },
+  };
+  const items: CaptureStatRecord[] = [];
+
+  for (const [mint, entry] of state.captureStats) {
+    entry.hits = entry.hits.filter((ts) => ts >= c24h);
+    if (!entry.hits.length) {
+      state.captureStats.delete(mint);
+      continue;
+    }
+    let count5m = 0;
+    let count1h = 0;
+    let count6h = 0;
+    const count24h = entry.hits.length;
+    for (const ts of entry.hits) {
+      if (ts >= c5m) count5m++;
+      if (ts >= c1h) count1h++;
+      if (ts >= c6h) count6h++;
+    }
+    if (count5m > 0) {
+      windows.m5.cas++;
+      windows.m5.pushes += count5m;
+    }
+    if (count1h > 0) {
+      windows.h1.cas++;
+      windows.h1.pushes += count1h;
+    }
+    if (count6h > 0) {
+      windows.h6.cas++;
+      windows.h6.pushes += count6h;
+    }
+    windows.h24.cas++;
+    windows.h24.pushes += count24h;
+
+    const ageMinNow =
+      entry.ageMin != null ? entry.ageMin + Math.max(0, (now - entry.lastAt) / 60000) : null;
+    items.push({
+      mint: entry.mint,
+      symbol: entry.symbol,
+      mc: entry.mc,
+      liqUsd: entry.liqUsd,
+      vol1h: entry.vol1h,
+      dex: entry.dex,
+      ageMin: ageMinNow,
+      lastAt: new Date(entry.lastAt).toISOString(),
+      count5m,
+      count1h,
+      count6h,
+      count24h,
+    });
+  }
+
+  items.sort((a, b) => Date.parse(b.lastAt) - Date.parse(a.lastAt) || b.count24h - a.count24h);
+  return {
+    windows,
+    totalTracked: items.length,
+    items: items.slice(0, 200),
+  };
+}
+
 function pruneState() {
   pruneMap(state.seen, 2000, 6 * 3600000, (ts) => ts);
   pruneMap(state.alerted, 1000, 24 * 3600000, (ts) => ts);
   pruneMap(state.latest, 300, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
   pruneMap(state.gapSaved, 500, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
+  pruneMap(state.captureStats, 600, CAPTURE_STATS_TTL_MS, (v) => v.lastAt);
+  pruneMap(state.discoverRolling, 300, 4 * 3600000, (v) => v.seenAt);
   pruneMap(state.mintCache, 500, ENV_CFG.mintCacheMin * 60000, (v) => v.at);
   pruneMap(state.poolCache, 80, ENV_CFG.poolCacheMin * 60000, (v) => v.at);
   pruneMap(state.dexTokenCache, 300, 5 * 60000, (v) => v.at);
@@ -1320,6 +1459,22 @@ export async function hydrateFromSupabase() {
         if (mapped.wall?.gapPct != null && mapped.wall.gapPct > 0 && !state.gapSaved.has(mapped.mint)) {
           state.gapSaved.set(mapped.mint, mapped);
         }
+        const ts = Date.parse(mapped.updatedAt || mapped.at || '') || 0;
+        if (ts > Date.now() - CAPTURE_STATS_TTL_MS && mapped.market) {
+          recordCaptureHit(
+            {
+              mint: mapped.mint,
+              symbol: mapped.symbol,
+              mc: mapped.market.mc,
+              liqUsd: mapped.market.liqUsd,
+              vol1h: mapped.market.vol1h,
+              dex: mapped.market.mainDex,
+              ageMin: mapped.market.ageMin,
+            },
+            ts,
+            0
+          );
+        }
       }
     }
 
@@ -1456,18 +1611,25 @@ async function fetchDexScreenerDiscovery(): Promise<{
     priorityMints.push(m);
   };
 
-  const [boostsRes, profilesRes, adsRes, ctoRes] = await Promise.allSettled([
-    fetchJson('https://api.dexscreener.com/token-boosts/latest/v1', {}, 10000),
-    fetchJson('https://api.dexscreener.com/token-profiles/latest/v1', {}, 10000),
-    fetchJson('https://api.dexscreener.com/ads/latest/v1', {}, 10000),
-    fetchJson('https://api.dexscreener.com/community-takeovers/latest/v1', {}, 10000),
-  ]);
+  const [boostsRes, topBoostsRes, profilesRes, adsRes, ctoRes, searchSolRes, searchPumpRes, searchMetRes] =
+    await Promise.allSettled([
+      fetchJson('https://api.dexscreener.com/token-boosts/latest/v1', {}, 10000),
+      fetchJson('https://api.dexscreener.com/token-boosts/top/v1', {}, 10000),
+      fetchJson('https://api.dexscreener.com/token-profiles/latest/v1', {}, 10000),
+      fetchJson('https://api.dexscreener.com/ads/latest/v1', {}, 10000),
+      fetchJson('https://api.dexscreener.com/community-takeovers/latest/v1', {}, 10000),
+      fetchJson('https://api.dexscreener.com/latest/dex/search?q=SOL', {}, 10000),
+      fetchJson('https://api.dexscreener.com/latest/dex/search?q=pump', {}, 10000),
+      fetchJson('https://api.dexscreener.com/latest/dex/search?q=meteora', {}, 10000),
+    ]);
 
-  if (boostsRes.status === 'fulfilled' && Array.isArray(boostsRes.value)) {
-    for (const x of boostsRes.value as Array<Record<string, unknown>>) {
-      if (x.chainId !== 'solana') continue;
-      const amt = Math.max(1, n(x.totalAmount) || n(x.amount));
-      pushTag(x.tokenAddress, { boostAmount: amt });
+  for (const res of [boostsRes, topBoostsRes]) {
+    if (res.status === 'fulfilled' && Array.isArray(res.value)) {
+      for (const x of res.value as Array<Record<string, unknown>>) {
+        if (x.chainId !== 'solana') continue;
+        const amt = Math.max(1, n(x.totalAmount) || n(x.amount));
+        pushTag(x.tokenAddress, { boostAmount: amt });
+      }
     }
   }
   if (profilesRes.status === 'fulfilled' && Array.isArray(profilesRes.value)) {
@@ -1495,28 +1657,44 @@ async function fetchDexScreenerDiscovery(): Promise<{
 
   state.dexTagCache = { at: Date.now(), tags };
 
-  const uniqueMints = [...new Set(priorityMints)].slice(0, 60);
   const pairsByMint = new Map<string, DsPairRaw[]>();
-  for (let i = 0; i < uniqueMints.length; i += 30) {
-    const batch = uniqueMints.slice(i, i + 30);
-    try {
-      const res = await fetchJson(`https://api.dexscreener.com/tokens/v1/solana/${batch.join(',')}`, {}, 10000);
-      if (Array.isArray(res)) {
-        for (const pair of res as DsPairRaw[]) {
-          if (pair.chainId !== 'solana' || !pair.baseToken?.address) continue;
-          const m = pair.baseToken.address;
-          const arr = pairsByMint.get(m) || [];
-          arr.push(pair);
-          pairsByMint.set(m, arr);
-          if ((pair.boosts?.active ?? 0) > 0) {
-            tags.set(m, mergeTags(tags.get(m), { boostAmount: pair.boosts!.active }));
-          }
-        }
-      }
-    } catch (e: unknown) {
-      log('dexscreener batch lỗi:', (e as Error).message);
+  const addPair = (pair: DsPairRaw) => {
+    if (pair.chainId !== 'solana' || !pair.baseToken?.address || !pair.pairAddress) return;
+    const m = pair.baseToken.address;
+    const arr = pairsByMint.get(m) || [];
+    if (!arr.some((p) => p.pairAddress === pair.pairAddress)) {
+      arr.push(pair);
+      pairsByMint.set(m, arr);
+    }
+    if ((pair.boosts?.active ?? 0) > 0) {
+      tags.set(m, mergeTags(tags.get(m), { boostAmount: pair.boosts!.active }));
+    }
+  };
+
+  for (const sRes of [searchSolRes, searchPumpRes, searchMetRes]) {
+    if (sRes.status === 'fulfilled' && sRes.value && typeof sRes.value === 'object') {
+      const pairs = (sRes.value as { pairs?: DsPairRaw[] }).pairs ?? [];
+      for (const pair of pairs) addPair(pair);
     }
   }
+
+  const uniqueMints = [...new Set(priorityMints)].slice(0, 120);
+  const batches: string[][] = [];
+  for (let i = 0; i < uniqueMints.length; i += 30) {
+    batches.push(uniqueMints.slice(i, i + 30));
+  }
+  await Promise.all(
+    batches.map(async (batch) => {
+      try {
+        const res = await fetchJson(`https://api.dexscreener.com/tokens/v1/solana/${batch.join(',')}`, {}, 10000);
+        if (Array.isArray(res)) {
+          for (const pair of res as DsPairRaw[]) addPair(pair);
+        }
+      } catch (e: unknown) {
+        log('dexscreener batch lỗi:', (e as Error).message);
+      }
+    })
+  );
 
   return { tags, pairsByMint };
 }
@@ -1771,11 +1949,18 @@ function passDiscoveryBounds(mc: number, liqUsd: number, ageMin: number | null, 
   return true;
 }
 
-export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCandidate[]> {
-  if (!forceRefresh && Date.now() - state.discoverCache.at < 45000 && state.discoverCache.items.length > 0) {
-    return state.discoverCache.items;
+async function fetchGtDiscoveryPools(forceRefresh = false): Promise<ParsedGtPool[]> {
+  const throttled = isThrottled();
+  if (
+    !forceRefresh &&
+    state.gtRawCache.pools.length > 0 &&
+    Date.now() - state.gtRawCache.at < 45000 &&
+    state.gtRawCache.throttled === throttled
+  ) {
+    return state.gtRawCache.pools;
   }
-  const feeds = isThrottled()
+
+  const feeds = throttled
     ? [
         '/networks/solana/dexes/meteora/pools?page=1',
         '/networks/solana/dexes/raydium-clmm/pools?page=1',
@@ -1783,16 +1968,45 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
       ]
     : [
         '/networks/solana/dexes/meteora/pools?page=1',
+        '/networks/solana/dexes/meteora/pools?page=2',
         '/networks/solana/dexes/raydium-clmm/pools?page=1',
         '/networks/solana/dexes/raydium/pools?page=1',
         '/networks/solana/new_pools?page=1',
         '/networks/solana/trending_pools?page=1',
+        '/networks/solana/trending_pools?page=2',
       ];
+
+  const parsed: ParsedGtPool[] = [];
+  for (const f of feeds) {
+    let data: unknown[] = [];
+    try {
+      data = (await gt(f))?.data ?? [];
+    } catch (e: unknown) {
+      log(`feed ${f} lỗi: ${(e as Error).message}`);
+      continue;
+    }
+    for (const raw of data) {
+      parsed.push(parseGtPool(raw));
+    }
+  }
+
+  if (parsed.length > 0) {
+    state.gtRawCache = { at: Date.now(), throttled, pools: parsed };
+  }
+  return parsed;
+}
+
+export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCandidate[]> {
+  if (!forceRefresh && Date.now() - state.discoverCache.at < 45000 && state.discoverCache.items.length > 0) {
+    return state.discoverCache.items;
+  }
 
   const dsPromise = fetchDexScreenerDiscovery().catch(() => ({
     tags: new Map<string, DexPaidTags>(),
     pairsByMint: new Map<string, DsPairRaw[]>(),
   }));
+  const gtPoolsParsed = await fetchGtDiscoveryPools(forceRefresh);
+  const ds = await dsPromise;
 
   const byMint = new Map<string, DiscoverCandidate>();
   const upsertCandidate = (
@@ -1854,21 +2068,6 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
     }
   };
 
-  const gtPoolsParsed: ParsedGtPool[] = [];
-  for (const f of feeds) {
-    let data: unknown[] = [];
-    try {
-      data = (await gt(f))?.data ?? [];
-    } catch (e: unknown) {
-      log(`feed ${f} lỗi: ${(e as Error).message}`);
-      continue;
-    }
-    for (const raw of data) {
-      gtPoolsParsed.push(parseGtPool(raw));
-    }
-  }
-
-  const ds = await dsPromise;
   for (const p of gtPoolsParsed) {
     const mint = memeMintOf(p);
     upsertCandidate(p, 'geckoterminal', mint ? ds.tags.get(mint) : undefined);
@@ -1879,7 +2078,33 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
     }
   }
 
-  const items = [...byMint.values()].sort((a, b) => {
+  const now = Date.now();
+  // Filter out dead tokens (Vol 1h < $300) and record capture hits for fresh live batch
+  const freshActive: DiscoverCandidate[] = [];
+  for (const item of byMint.values()) {
+    if (item.vol1h < MIN_DISCOVER_VOL_H1) continue;
+    freshActive.push(item);
+    state.discoverRolling.set(item.mint, { item, seenAt: now });
+    recordCaptureHit(item, now);
+  }
+
+  // Merge recently discovered quality CAs (last 4h) that still match MC/LP/Vol bounds so narrow MC windows keep 20-40+ CAs
+  const mergedMap = new Map<string, DiscoverCandidate>();
+  for (const item of freshActive) mergedMap.set(item.mint, item);
+  for (const [mint, entry] of state.discoverRolling) {
+    if (now - entry.seenAt > 4 * 3600000) {
+      state.discoverRolling.delete(mint);
+      continue;
+    }
+    if (mergedMap.has(mint)) continue;
+    const it = entry.item;
+    if (it.vol1h < MIN_DISCOVER_VOL_H1) continue;
+    const ageNow = it.ageMin != null ? it.ageMin + (now - entry.seenAt) / 60000 : null;
+    if (!passDiscoveryBounds(it.mc, it.liqUsd, ageNow, false)) continue;
+    mergedMap.set(mint, { ...it, ageMin: ageNow });
+  }
+
+  const items = [...mergedMap.values()].sort((a, b) => {
     const wallScore = (x: DiscoverCandidate) => (x.directMeteora ? 2 : x.hasRaydiumClmm ? 1 : 0);
     const paidScore = (x: DiscoverCandidate) =>
       Number(Boolean(x.dexPaid || x.dexAd || (x.boostAmount ?? 0) > 0));
@@ -1889,48 +2114,33 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
       b.vol1h - a.vol1h
     );
   });
-  state.discoverCache = { at: Date.now(), items };
+  state.discoverCache = { at: now, items };
   return items;
 }
 
 async function discoverForScan() {
-  const feeds = isThrottled()
-    ? [
-        '/networks/solana/dexes/meteora/pools?page=1',
-        '/networks/solana/dexes/raydium-clmm/pools?page=1',
-        '/networks/solana/trending_pools?page=1',
-      ]
-    : [
-        '/networks/solana/dexes/meteora/pools?page=1',
-        '/networks/solana/dexes/raydium-clmm/pools?page=1',
-        '/networks/solana/dexes/raydium/pools?page=1',
-        '/networks/solana/new_pools?page=1',
-        '/networks/solana/trending_pools?page=1',
-      ];
-
   const dsPromise = fetchDexScreenerDiscovery().catch(() => ({
     tags: new Map<string, DexPaidTags>(),
     pairsByMint: new Map<string, DsPairRaw[]>(),
   }));
-
-  const gtPoolsParsed: ParsedGtPool[] = [];
-  for (const f of feeds) {
-    let data: unknown[] = [];
-    try {
-      data = (await gt(f))?.data ?? [];
-    } catch (e: unknown) {
-      log(`feed ${f} lỗi: ${(e as Error).message}`);
-      continue;
-    }
-    for (const raw of data) {
-      gtPoolsParsed.push(parseGtPool(raw));
-    }
-  }
-
+  const gtPoolsParsed = await fetchGtDiscoveryPools(false);
   const ds = await dsPromise;
+
   const cands = new Map<
     string,
-    { mint: string; direct: boolean; clmm: boolean; isNewPool: boolean; vol1h: number; tags: DexPaidTags }
+    {
+      mint: string;
+      symbol: string;
+      mc: number;
+      liqUsd: number;
+      dex: string;
+      ageMin: number | null;
+      direct: boolean;
+      clmm: boolean;
+      isNewPool: boolean;
+      vol1h: number;
+      tags: DexPaidTags;
+    }
   >();
 
   const considerPool = (p: ParsedGtPool, dsTags?: DexPaidTags) => {
@@ -1938,10 +2148,11 @@ async function discoverForScan() {
     if (!mint || !p.address) return;
     const age = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
     if (!passDiscoveryBounds(p.mc, p.liqUsd, age, true)) return;
-    if (p.vol.h1 < runtimeCfg.minVolH1) return;
+    if (p.vol.h1 < Math.max(MIN_DISCOVER_VOL_H1, runtimeCfg.minVolH1)) return;
 
     const pumpGraduated = mint.endsWith('pump') && !/^pumpfun$/i.test(p.dex);
     const mergedTags = mergeTags(dsTags, { pumpGraduated });
+    const symbol = (p.name.split(' / ')[0] || mint.slice(0, 6)).replace(/^\$/, '');
 
     const direct = isDlmmDex(p.dex);
     const clmm = isClmmDex(p.dex);
@@ -1950,6 +2161,11 @@ async function discoverForScan() {
 
     const prev = cands.get(mint) || {
       mint,
+      symbol,
+      mc: p.mc,
+      liqUsd: p.liqUsd,
+      dex: p.dex || 'unknown',
+      ageMin: age,
       direct: false,
       clmm: false,
       isNewPool: false,
@@ -1959,7 +2175,11 @@ async function discoverForScan() {
     prev.direct = prev.direct || direct;
     prev.clmm = prev.clmm || clmm;
     prev.isNewPool = prev.isNewPool || isNewPool;
+    prev.mc = Math.max(prev.mc, p.mc);
+    prev.liqUsd = Math.max(prev.liqUsd, p.liqUsd);
     prev.vol1h = Math.max(prev.vol1h, p.vol.h1);
+    if (direct) prev.dex = p.dex;
+    else if (clmm && !prev.direct) prev.dex = p.dex;
     prev.tags = mergeTags(prev.tags, mergedTags);
     cands.set(mint, prev);
   };
@@ -1975,6 +2195,10 @@ async function discoverForScan() {
   }
 
   const now = Date.now();
+  for (const c of cands.values()) {
+    recordCaptureHit(c, now);
+  }
+
   return [...cands.values()]
     .filter((c) => {
       if (runtimeCfg.onlyDexPaid) {
@@ -2327,6 +2551,7 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
       : [],
     events: canReadData ? state.events.slice(0, 60) : [],
     recentEvaluations: canReadData ? state.recentEvaluations : [],
+    captureStats: canReadData ? buildCaptureStatsPayload() : undefined,
   };
 }
 

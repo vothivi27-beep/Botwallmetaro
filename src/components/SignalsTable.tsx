@@ -801,7 +801,7 @@ export function SignalsTable({
                 Nguồn Solana trực tiếp
               </h2>
               <p className="text-xs text-slate-400 mt-0.5 truncate sm:whitespace-normal">
-                GeckoTerminal (Meteora, Raydium, Trending) + DexScreener (Paid, Boost, Ad) theo khung MC & LP.
+                GeckoTerminal (trang 1–2) + DexScreener (Top Boost, Paid, Ad) · đã lọc Vol 1h ≥ $300.
               </p>
             </div>
             <button
