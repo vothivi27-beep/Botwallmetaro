@@ -180,6 +180,8 @@ export function InfraSetupPanel({ overview, onSaveConfig }: InfraSetupPanelProps
                 ['slPct', 'Stop Loss (%)', 1],
                 ['minRr', 'RR tối thiểu', 0.1],
                 ['oneSidedRatio', 'Bên mua tối đa (tỷ lệ)', 0.05],
+                ['minMcUsd', 'MC tối thiểu ($)', 5000],
+                ['maxMcUsd', 'MC tối đa ($)', 100000],
                 ['minLiqUsd', 'LP tối thiểu ($)', 1000],
                 ['minVolH1', 'Vol 1h tối thiểu ($)', 500],
               ] as const

@@ -501,7 +501,7 @@ export function SignalsTable({
               Nguồn Solana trực tiếp
             </h2>
             <p className="text-xs text-slate-400 mt-0.5 truncate sm:whitespace-normal">
-              Tổng hợp Meteora DLMM, new_pools và trending_pools trên Solana.
+              Đã lọc theo ngưỡng MC & LP trong Cài đặt (ưu tiên Meteora DLMM).
             </p>
           </div>
           <button

@@ -108,8 +108,8 @@ export const runtimeCfg: RuntimeFilterConfig = {
   watchEverySec: num('WATCH_EVERY_SEC', 120),
   maxLookups: num('MAX_LOOKUPS_PER_CYCLE', 8),
   minLiqUsd: num('MIN_LIQ_USD', 8000),
-  minMcUsd: num('MIN_MC_USD', 30000),
-  maxMcUsd: num('MAX_MC_USD', 10000000),
+  minMcUsd: num('MIN_MC_USD', 20000),
+  maxMcUsd: num('MAX_MC_USD', 5000000),
   minAgeMin: num('MIN_AGE_MIN', 3),
   maxAgeMin: num('MAX_AGE_MIN', 4320),
   minVolH1: num('MIN_VOL_H1_USD', 2500),
@@ -1213,9 +1213,13 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
       const p = parseGtPool(raw);
       const mint = memeMintOf(p);
       if (!mint || !p.address) continue;
+      const ageMin = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
+      if (!p.mc || p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd) continue;
+      if (p.liqUsd < Math.min(5000, runtimeCfg.minLiqUsd)) continue;
+      if (ageMin != null && ageMin > Math.max(runtimeCfg.maxAgeMin, 10080)) continue;
+
       const directMeteora = isDlmmDex(p.dex);
       const isNewPool = directMeteora && !state.seenPools.has(p.address);
-      const ageMin = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
       const h1 = p.tx.h1;
       const bs = h1.sells > 0 ? Math.min(5, h1.buys / h1.sells) : h1.buys > 0 ? 3 : 0;
       const symbol = (p.name.split(' / ')[0] || mint.slice(0, 6)).replace(/^\$/, '');
@@ -1251,7 +1255,6 @@ async function discoverForScan() {
     ? ['/networks/solana/dexes/meteora/pools?page=1', '/networks/solana/trending_pools?page=1']
     : [
         '/networks/solana/dexes/meteora/pools?page=1',
-        '/networks/solana/dexes/meteora/pools?page=2',
         '/networks/solana/new_pools?page=1',
         '/networks/solana/trending_pools?page=1',
       ];
@@ -1270,7 +1273,7 @@ async function discoverForScan() {
       if (!mint || !p.address) continue;
       const age = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
       if (p.liqUsd < runtimeCfg.minLiqUsd) continue;
-      if (p.mc && (p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd)) continue;
+      if (!p.mc || p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd) continue;
       if (age != null && (age < runtimeCfg.minAgeMin || age > runtimeCfg.maxAgeMin)) continue;
       if (p.vol.h1 < runtimeCfg.minVolH1) continue;
 
@@ -1503,6 +1506,7 @@ export function updateRuntimeConfig(patch: Record<string, unknown>): RuntimeFilt
   if (typeof patch.requireNoFreeze === 'boolean') runtimeCfg.requireNoFreeze = patch.requireNoFreeze;
   if (typeof patch.requireNoMint === 'boolean') runtimeCfg.requireNoMint = patch.requireNoMint;
   if (typeof patch.traceOwner === 'boolean') runtimeCfg.traceOwner = patch.traceOwner;
+  state.discoverCache.at = 0;
   return { ...runtimeCfg };
 }
 
