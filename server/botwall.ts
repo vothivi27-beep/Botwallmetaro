@@ -90,7 +90,6 @@ export const ENV_CFG = {
   frontCumPct: num('FRONT_CUM_PCT', 0.2),
   scanRangePct: num('SCAN_RANGE_PCT', 400),
   maxBins: num('MAX_BINS', 1000),
-  oneSidedRatio: num('ONE_SIDED_RATIO', 0.05),
   nearFrontPct: num('NEAR_FRONT_PCT', 4),
   watchTtlMin: num('WATCH_TTL_MIN', 180),
   watchMax: num('WATCH_MAX', 15),
@@ -116,13 +115,14 @@ export const runtimeCfg: RuntimeFilterConfig = {
   minVolH1: num('MIN_VOL_H1_USD', 2500),
   minBs: num('MIN_BUY_SELL_H1', 0.85),
   minChg5m: num('MIN_CHG_5M', -12),
-  minWallPct: num('MIN_WALL_PCT', 2),
-  minGapPct: num('MIN_GAP_PCT', 12),
+  minWallPct: num('MIN_WALL_PCT', 1.0),
+  minGapPct: num('MIN_GAP_PCT', 10),
   maxGapPct: num('MAX_GAP_PCT', 180),
   tpBufferPct: num('TP_BUFFER_PCT', 3),
   slPct: num('SL_PCT', 12),
-  minRr: num('MIN_RR', 1.2),
-  minScore: num('MIN_SCORE', 55),
+  minRr: num('MIN_RR', 1.0),
+  minScore: num('MIN_SCORE', 52),
+  oneSidedRatio: num('ONE_SIDED_RATIO', 0.2),
   requireKnownQuote: bool('REQUIRE_KNOWN_QUOTE', true),
   requireNoFreeze: bool('REQUIRE_NO_FREEZE', true),
   requireNoMint: bool('REQUIRE_NO_MINT', false),
@@ -725,7 +725,7 @@ async function analyzeWall(poolAddr: string, mint: string, { keepPool = false } 
     activeId,
     activePrice: sig(activePrice),
     frontPrice: w.frontRatio ? sig(activePrice * w.frontRatio) : null,
-    oneSided: w.bidRatio == null ? null : w.bidRatio < ENV_CFG.oneSidedRatio,
+    oneSided: w.bidRatio == null ? null : w.bidRatio < runtimeCfg.oneSidedRatio,
     scanIncomplete,
     coveredPct: sig(coveredPct, 4),
     authorities: {
@@ -778,13 +778,19 @@ export function decide(
   }
 
   need((wall.wallPct ?? 0) >= cfg.minWallPct, `tường nhỏ (${(wall.wallPct ?? 0).toFixed(1)}% supply)`);
+  const effectiveOneSided =
+    wall.bidRatio != null ? wall.bidRatio < cfg.oneSidedRatio : wall.oneSided;
+  const bidRatioMsg =
+    wall.bidRatio != null
+      ? `bên mua ${(wall.bidRatio * 100).toFixed(0)}% tường (vượt ${(cfg.oneSidedRatio * 100).toFixed(0)}%)`
+      : 'pool có thanh khoản bên mua, không phải tường thuần';
   if (cfg.requireKnownQuote) {
     need(
-      wall.oneSided === true,
-      wall.oneSided == null ? 'quote không thuộc SOL/USDC/USDT' : 'pool có thanh khoản bên mua, không phải tường thuần'
+      effectiveOneSided === true,
+      effectiveOneSided == null ? 'quote không thuộc SOL/USDC/USDT' : bidRatioMsg
     );
   } else {
-    need(wall.oneSided !== false, 'pool có thanh khoản bên mua, không phải tường thuần');
+    need(effectiveOneSided !== false, bidRatioMsg);
   }
   need(wall.gapPct >= cfg.minGapPct, `mép tường quá gần (+${wall.gapPct.toFixed(0)}%)`);
   need(wall.gapPct <= cfg.maxGapPct, `mép tường quá xa (+${wall.gapPct.toFixed(0)}%)`);
@@ -811,9 +817,11 @@ export function decide(
   add(Math.min(15, Math.max(0, ((plan.rr ?? 0) - 1) * 10)), `RR ${plan.rr}`);
   add(Math.min(15, Math.max(0, (market.bs - 1) * 15)), `B/S ${market.bs.toFixed(2)}`);
   if (market.buyers1h >= 50) add(5, `${market.buyers1h} người mua 1h`);
-  if ((wall.wallPct ?? 0) >= 3 && (wall.wallPct ?? 0) <= 30) add(5, `tường ${(wall.wallPct ?? 0).toFixed(1)}% supply`);
+  if ((wall.wallPct ?? 0) >= 2 && (wall.wallPct ?? 0) <= 30) add(5, `tường ${(wall.wallPct ?? 0).toFixed(1)}% supply`);
   else if ((wall.wallPct ?? 0) > 30) add(-5, `tường rất lớn ${(wall.wallPct ?? 0).toFixed(0)}%`);
-  if (wall.oneSided === true) add(5, 'pool 1 phía');
+  if (effectiveOneSided === true) {
+    add(5, wall.bidRatio != null && wall.bidRatio <= 0.05 ? 'pool 1 phía thuần' : 'tường bán áp đảo');
+  }
   if (market.ageMin != null && market.ageMin >= 15 && market.ageMin <= 360) add(5, 'tuổi 15p–6h');
   if (wall.authorities?.mintRevoked && wall.authorities?.freezeRevoked) add(3, 'đã revoke mint & freeze');
   else if (wall.authorities && !wall.authorities.mintRevoked) add(-10, 'còn quyền mintAuthority');
@@ -1490,6 +1498,7 @@ export function updateRuntimeConfig(patch: Record<string, unknown>): RuntimeFilt
   if ('slPct' in patch) runtimeCfg.slPct = clampNum(patch.slPct, 1, 80, runtimeCfg.slPct);
   if ('minRr' in patch) runtimeCfg.minRr = clampNum(patch.minRr, 0.2, 20, runtimeCfg.minRr);
   if ('minScore' in patch) runtimeCfg.minScore = clampNum(patch.minScore, 0, 100, runtimeCfg.minScore);
+  if ('oneSidedRatio' in patch) runtimeCfg.oneSidedRatio = clampNum(patch.oneSidedRatio, 0.01, 2.0, runtimeCfg.oneSidedRatio);
   if (typeof patch.requireKnownQuote === 'boolean') runtimeCfg.requireKnownQuote = patch.requireKnownQuote;
   if (typeof patch.requireNoFreeze === 'boolean') runtimeCfg.requireNoFreeze = patch.requireNoFreeze;
   if (typeof patch.requireNoMint === 'boolean') runtimeCfg.requireNoMint = patch.requireNoMint;

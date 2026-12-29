@@ -142,6 +142,7 @@ export interface RuntimeFilterConfig {
   slPct: number;
   minRr: number;
   minScore: number;
+  oneSidedRatio: number;
   requireKnownQuote: boolean;
   requireNoFreeze: boolean;
   requireNoMint: boolean;

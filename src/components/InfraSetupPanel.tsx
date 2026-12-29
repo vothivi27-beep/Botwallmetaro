@@ -176,6 +176,7 @@ export function InfraSetupPanel({ overview, onSaveConfig }: InfraSetupPanelProps
                 ['tpBufferPct', 'Đệm TP dưới mép (%)', 0.5],
                 ['slPct', 'Stop Loss (%)', 1],
                 ['minRr', 'RR tối thiểu', 0.1],
+                ['oneSidedRatio', 'Bên mua tối đa (tỷ lệ)', 0.05],
                 ['minLiqUsd', 'LP tối thiểu ($)', 1000],
                 ['minVolH1', 'Vol 1h tối thiểu ($)', 500],
               ] as const

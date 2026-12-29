@@ -176,6 +176,29 @@ export function MintInspector({
             )}
           </div>
 
+          {result.wall && (
+            <div className="border border-slate-800 bg-slate-950/70 rounded-lg px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3">
+              <div className="text-slate-200">
+                {result.wall.gapPct == null || result.wall.wallPct < 0.5 ? (
+                  <span>Không thấy tường xả DLMM đáng kể chắn phía trên.</span>
+                ) : result.wall.gapPct < 10 ? (
+                  <span className="text-amber-300">
+                    Cẩn thận trần cản gần: tường {result.wall.wallPct.toFixed(1)}% supply nằm sát giá (+{result.wall.gapPct.toFixed(1)}%).
+                  </span>
+                ) : (
+                  <span className="text-emerald-300">
+                    Có khoảng trống +{result.wall.gapPct.toFixed(1)}% tới mép tường {result.wall.wallPct.toFixed(1)}% supply — chú ý chốt dưới mép tường.
+                  </span>
+                )}
+              </div>
+              {result.wall.bidRatio != null && (
+                <span className="font-mono text-slate-400 tabular-nums">
+                  Bên mua / Tường: {(result.wall.bidRatio * 100).toFixed(0)}%
+                </span>
+              )}
+            </div>
+          )}
+
           {result.wall && <BinWallChart wall={result.wall} plan={result.plan} />}
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6 text-xs">
