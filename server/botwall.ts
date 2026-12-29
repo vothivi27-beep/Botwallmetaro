@@ -308,12 +308,15 @@ interface DexTokenSnapshot {
   at: number;
 }
 
+const GAP_SAVE_TTL_MS = 3 * 24 * 3600000;
+
 const state = {
   seen: new Map<string, number>(),
   seenPools: new Set<string>(),
   alerted: new Map<string, number>(),
   watch: new Map<string, InternalWatchItem>(),
   latest: new Map<string, WallSignalRecord>(),
+  gapSaved: new Map<string, WallSignalRecord>(),
   events: [] as WallEventRecord[],
   recentEvaluations: [] as RecentEvaluation[],
   mintCache: new Map<
@@ -326,6 +329,7 @@ const state = {
   discoverCache: { at: 0, items: [] as DiscoverCandidate[] },
   lastScan: null as string | null,
   lastError: null as string | null,
+  lastSbCleanupAt: 0,
   scannerStarted: false,
   scannerPaused: false,
   scanInFlight: false,
@@ -445,7 +449,8 @@ function pruneMap<K, V>(map: Map<K, V>, maxSize: number, ttlMs: number, tsOf: (v
 function pruneState() {
   pruneMap(state.seen, 2000, 6 * 3600000, (ts) => ts);
   pruneMap(state.alerted, 1000, 24 * 3600000, (ts) => ts);
-  pruneMap(state.latest, 300, 12 * 3600000, (r) => Date.parse(r.at || '') || 0);
+  pruneMap(state.latest, 300, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
+  pruneMap(state.gapSaved, 500, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
   pruneMap(state.mintCache, 500, ENV_CFG.mintCacheMin * 60000, (v) => v.at);
   pruneMap(state.poolCache, 80, ENV_CFG.poolCacheMin * 60000, (v) => v.at);
   pruneMap(state.dexTokenCache, 300, 5 * 60000, (v) => v.at);
@@ -453,6 +458,16 @@ function pruneState() {
     const first = state.seenPools.values().next().value;
     if (first === undefined) break;
     state.seenPools.delete(first);
+  }
+  if (ENV_CFG.sbUrl && ENV_CFG.sbKey && Date.now() - state.lastSbCleanupAt > 30 * 60000) {
+    state.lastSbCleanupAt = Date.now();
+    const expiredCutoff = new Date(Date.now() - GAP_SAVE_TTL_MS).toISOString();
+    void sb(
+      'DELETE',
+      `wall_signals?status=eq.SKIP&updated_at=lt.${encodeURIComponent(expiredCutoff)}`,
+      undefined,
+      { Prefer: 'return=minimal' }
+    ).catch((e: unknown) => log('dọn gap hết hạn Supabase lỗi:', (e as Error).message));
   }
 }
 
@@ -1186,36 +1201,50 @@ async function saveEvent(mint: string, symbol: string, type: string, detail: Rec
 
 function mapSupabaseSignalRow(row: Record<string, unknown>): WallSignalRecord {
   const activePrice = row.active_price != null ? Number(row.active_price) : null;
+  const frontPrice = row.front_price != null ? Number(row.front_price) : null;
   const tpPrice = row.tp_price != null ? Number(row.tp_price) : null;
   const slPrice = row.sl_price != null ? Number(row.sl_price) : null;
   const tpPct =
     activePrice && tpPrice && activePrice > 0 ? sig(((tpPrice / activePrice) - 1) * 100, 4) : null;
   const slPct =
     activePrice && slPrice && activePrice > 0 ? Math.round(((1 - slPrice / activePrice) * 100) * 10) / 10 : runtimeCfg.slPct;
+  const reasons = Array.isArray(row.reasons) ? (row.reasons as string[]) : [];
+  const fails = Array.isArray(row.fails) ? (row.fails as string[]) : [];
+  const market = (row.market as MarketMetrics) || undefined;
+  const dexType: 'meteora-dlmm' | 'raydium-clmm' =
+    reasons.includes('Pool Raydium CLMM') || /clmm/i.test(market?.mainDex || '')
+      ? 'raydium-clmm'
+      : 'meteora-dlmm';
+  const updatedStr = row.updated_at ? String(row.updated_at) : undefined;
+  const updatedMs = updatedStr ? Date.parse(updatedStr) : NaN;
+  const expiresAt = Number.isFinite(updatedMs) ? new Date(updatedMs + GAP_SAVE_TTL_MS).toISOString() : undefined;
 
   return {
     mint: String(row.mint || ''),
     symbol: String(row.symbol || ''),
     status: (row.status as SignalStatus) || 'WATCH',
     score: Number(row.score || 0),
-    reasons: Array.isArray(row.reasons) ? (row.reasons as string[]) : [],
-    fails: Array.isArray(row.fails) ? (row.fails as string[]) : [],
-    market: (row.market as MarketMetrics) || undefined,
+    reasons,
+    fails,
+    reason: fails.length ? fails.join('; ') : undefined,
+    market,
     wall: row.pool
       ? {
           pool: String(row.pool),
+          dexType,
           memeIsX: true,
           quoteSymbol: row.quote_symbol ? String(row.quote_symbol) : null,
           binStep: 0,
           activeId: 0,
           activePrice,
-          frontPrice: row.front_price != null ? Number(row.front_price) : null,
+          frontPrice,
           oneSided: row.one_sided as boolean | null,
           scanIncomplete: false,
           coveredPct: null,
           wallPct: row.wall_pct != null ? Number(row.wall_pct) : 0,
           binCount: 0,
-          frontRatio: null,
+          frontRatio:
+            activePrice && frontPrice && activePrice > 0 ? sig(frontPrice / activePrice, 6) : null,
           gapPct: row.gap_pct != null ? Number(row.gap_pct) : null,
           firstAnyRatio: null,
           spanPct: null,
@@ -1239,8 +1268,9 @@ function mapSupabaseSignalRow(row: Record<string, unknown>): WallSignalRecord {
           }
         : null,
     firstSeen: row.first_seen ? String(row.first_seen) : undefined,
-    updatedAt: row.updated_at ? String(row.updated_at) : undefined,
-    at: row.updated_at ? String(row.updated_at) : undefined,
+    updatedAt: updatedStr,
+    at: updatedStr,
+    expiresAt,
   };
 }
 
@@ -1275,15 +1305,20 @@ export async function hydrateFromSupabase() {
       }
     }
 
+    const gapCutoff = new Date(Date.now() - GAP_SAVE_TTL_MS).toISOString();
     const recentRows = (await sb(
       'GET',
-      'wall_signals?order=updated_at.desc&limit=50'
+      `wall_signals?updated_at=gte.${encodeURIComponent(gapCutoff)}&order=updated_at.desc&limit=200`
     )) as Array<Record<string, unknown>> | null;
     if (Array.isArray(recentRows)) {
       for (const row of recentRows) {
         const mapped = mapSupabaseSignalRow(row);
-        if (mapped.mint && !state.latest.has(mapped.mint)) {
+        if (!mapped.mint) continue;
+        if (mapped.status !== 'SKIP' && !state.latest.has(mapped.mint)) {
           state.latest.set(mapped.mint, mapped);
+        }
+        if (mapped.wall?.gapPct != null && mapped.wall.gapPct > 0 && !state.gapSaved.has(mapped.mint)) {
+          state.gapSaved.set(mapped.mint, mapped);
         }
       }
     }
@@ -1561,14 +1596,25 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
           h1: Math.max(prev.vol.h1, p.vol.h1),
           h24: Math.max(prev.vol.h24, p.vol.h24),
         },
+        tx: {
+          m5: prev.tx.m5,
+          h1: {
+            buys: Math.max(prev.tx.h1.buys, p.tx.h1.buys),
+            sells: Math.max(prev.tx.h1.sells, p.tx.h1.sells),
+            buyers: Math.max(prev.tx.h1.buyers, p.tx.h1.buyers),
+            sellers: Math.max(prev.tx.h1.sellers, p.tx.h1.sellers),
+          },
+        },
         createdAt: prev.createdAt || p.createdAt,
       });
     }
   }
 
   const pools = [...byAddr.values()];
-  const mine = pools.filter((p) => p.baseMint === mint);
-  const main = [...mine].sort((a, b) => b.vol.h24 - a.vol.h24 || b.liqUsd - a.liqUsd)[0];
+  const mine = pools.filter((p) => p.baseMint === mint || p.quoteMint === mint);
+  const main = [...mine].sort(
+    (a, b) => Number(b.baseMint === mint) - Number(a.baseMint === mint) || b.vol.h24 - a.vol.h24 || b.liqUsd - a.liqUsd
+  )[0];
   if (!main) return { mint, symbol: mint.slice(0, 6), score: 0, status: 'SKIP', reason: 'không có pool phù hợp' };
 
   const created = pools.map((p) => p.createdAt).filter((x): x is number => Boolean(x));
@@ -1684,18 +1730,27 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
   }
   delete best._pool;
 
+  const nowIso = new Date().toISOString();
   const result: WallSignalRecord = {
     mint,
     symbol,
     ...d,
     market,
     wall: best,
-    at: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    at: nowIso,
+    updatedAt: nowIso,
+    expiresAt: new Date(Date.now() + GAP_SAVE_TTL_MS).toISOString(),
   };
 
+  if (result.wall?.gapPct != null && result.wall.gapPct > 0) {
+    state.gapSaved.set(mint, result);
+    if (force && result.status === 'SKIP') {
+      void saveSignal(result).catch((e: unknown) => log('saveGapCandidate lỗi:', (e as Error).message));
+    }
+  }
   if (force && d.status !== 'SKIP') {
     state.latest.set(mint, result);
+    void saveSignal(result).catch((e: unknown) => log('saveSignal manual lỗi:', (e as Error).message));
   }
   return result;
 }
@@ -1937,7 +1992,24 @@ async function discoverForScan() {
 }
 
 async function publish(r: WallSignalRecord) {
-  if (r.status === 'SKIP') return;
+  const hasGap = r.wall?.gapPct != null && r.wall.gapPct > 0;
+  if (hasGap) {
+    const stored: WallSignalRecord = {
+      ...r,
+      expiresAt: r.expiresAt || new Date(Date.now() + GAP_SAVE_TTL_MS).toISOString(),
+    };
+    state.gapSaved.set(r.mint, stored);
+  }
+  if (r.status === 'SKIP') {
+    if (hasGap) {
+      try {
+        await saveSignal(r);
+      } catch (e: unknown) {
+        log('saveGapCandidate lỗi:', (e as Error).message);
+      }
+    }
+    return;
+  }
   state.latest.set(r.mint, r);
   try {
     await saveSignal(r);
@@ -2236,6 +2308,19 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
             (Date.parse(b.updatedAt || b.at || '') || 0) - (Date.parse(a.updatedAt || a.at || '') || 0) ||
             b.score - a.score
         )
+      : [],
+    gapSaved: canReadData
+      ? [...state.gapSaved.values()]
+          .filter((item) => {
+            const ts = Date.parse(item.updatedAt || item.at || '') || 0;
+            return ts > 0 && Date.now() - ts <= GAP_SAVE_TTL_MS;
+          })
+          .sort(
+            (a, b) =>
+              (Date.parse(b.updatedAt || b.at || '') || 0) - (Date.parse(a.updatedAt || a.at || '') || 0) ||
+              (b.wall?.gapPct ?? 0) - (a.wall?.gapPct ?? 0)
+          )
+          .slice(0, 200)
       : [],
     watching: canReadData
       ? [...state.watch.values()].map((w) => ({ ...w, flags: [...w.flags] }))

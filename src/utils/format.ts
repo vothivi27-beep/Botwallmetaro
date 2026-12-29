@@ -75,3 +75,16 @@ export function statusMeta(status: SignalStatus | string): {
 export function debotUrl(mint: string): string {
   return `https://debot.ai/token/solana/${encodeURIComponent(mint)}`;
 }
+
+export function fmtTimeRemaining(expiresAtIso: string | null | undefined): string {
+  if (!expiresAtIso) return '3 ngày';
+  const ms = Date.parse(expiresAtIso) - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return 'Sắp hết hạn';
+  const totalMin = Math.floor(ms / 60000);
+  if (totalMin < 60) return `Còn ${Math.max(1, totalMin)}p`;
+  const totalHours = Math.floor(totalMin / 60);
+  if (totalHours < 24) return `Còn ${totalHours}h`;
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `Còn ${days}n ${remHours}h` : `Còn ${days}n`;
+}

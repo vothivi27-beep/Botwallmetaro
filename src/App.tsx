@@ -420,6 +420,7 @@ export default function App() {
             {tab === 'signals' && overview && (
               <SignalsTable
                 signals={overview.signals}
+                gapSaved={overview.gapSaved ?? []}
                 recentEvaluations={overview.recentEvaluations ?? []}
                 discoverItems={discoverItems}
                 discoverLoading={discoverLoading}

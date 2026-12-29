@@ -1,10 +1,11 @@
 import { useMemo, useState } from 'react';
 import { ExternalLink, RefreshCw, Search } from 'lucide-react';
 import type { DiscoverCandidate, RecentEvaluation, WallSignalRecord } from '../types/wall';
-import { debotUrl, fmtAgeMin, fmtRelativeTime, fmtUsd, shortAddr, statusMeta } from '../utils/format';
+import { debotUrl, fmtAgeMin, fmtRelativeTime, fmtTimeRemaining, fmtUsd, shortAddr, statusMeta } from '../utils/format';
 
 interface SignalsTableProps {
   signals: WallSignalRecord[];
+  gapSaved?: WallSignalRecord[];
   recentEvaluations: RecentEvaluation[];
   discoverItems: DiscoverCandidate[];
   discoverLoading: boolean;
@@ -16,7 +17,7 @@ interface SignalsTableProps {
   scanning: boolean;
 }
 
-type StatusFilter = 'ALL' | 'SIGNAL' | 'WATCH' | 'CLOSED' | 'RECENT';
+type StatusFilter = 'ALL' | 'SIGNAL' | 'WATCH' | 'GAP' | 'CLOSED' | 'RECENT';
 type FeedFilter = 'ALL' | 'WALL_DEX' | 'RAYDIUM' | 'DEX_PAID' | 'BOOST' | 'PUMP_KEY';
 
 function formatDexTags(item: {
@@ -39,6 +40,7 @@ function formatDexTags(item: {
 
 export function SignalsTable({
   signals,
+  gapSaved = [],
   recentEvaluations,
   discoverItems,
   discoverLoading,
@@ -69,6 +71,14 @@ export function SignalsTable({
       return s.symbol.toLowerCase().includes(q) || s.mint.toLowerCase().includes(q);
     });
   }, [signals, filter, query]);
+
+  const filteredGap = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return gapSaved.filter((s) => {
+      if (!q) return true;
+      return s.symbol.toLowerCase().includes(q) || s.mint.toLowerCase().includes(q);
+    });
+  }, [gapSaved, query]);
 
   const filteredRecent = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -101,7 +111,9 @@ export function SignalsTable({
             <span className="text-xs text-slate-400 font-mono tabular-nums">
               {filter === 'RECENT'
                 ? `${filteredRecent.length} / ${recentEvaluations.length} CA`
-                : `${filtered.length} / ${signals.length} kèo`}
+                : filter === 'GAP'
+                  ? `${filteredGap.length} / ${gapSaved.length} ca (lưu 3 ngày)`
+                  : `${filtered.length} / ${signals.length} kèo`}
             </span>
           </div>
 
@@ -112,6 +124,7 @@ export function SignalsTable({
                   ['ALL', 'Tất cả'],
                   ['SIGNAL', 'SIGNAL'],
                   ['WATCH', 'WATCH'],
+                  ['GAP', `Có Gap (${gapSaved.length})`],
                   ['CLOSED', 'Đã đóng'],
                   ['RECENT', `Vừa quét (${recentEvaluations.length})`],
                 ] as const
@@ -144,7 +157,235 @@ export function SignalsTable({
           </div>
         </div>
 
-        {filter === 'RECENT' ? (
+        {filter === 'GAP' ? (
+          filteredGap.length === 0 ? (
+            <div className="p-6 sm:p-10 text-center">
+              <p className="text-sm text-slate-300 font-medium">
+                {gapSaved.length === 0
+                  ? 'Chưa có ca nào có khoảng Gap được lưu'
+                  : 'Không có ca có Gap nào khớp từ khóa'}
+              </p>
+              <p className="text-xs text-slate-400 mt-1.5 max-w-lg mx-auto">
+                Mọi token quét ra tường bán có khoảng Gap (kể cả SKIP như $Max) sẽ tự động lưu tại đây và hết hạn sau 3 ngày.
+              </p>
+              {heliusReady && (
+                <button
+                  type="button"
+                  disabled={scanning}
+                  onClick={onTriggerScan}
+                  className="mt-4 min-h-[42px] px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer"
+                >
+                  {scanning ? 'Đang quét...' : 'Chạy vòng quét ngay'}
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Mobile Saved Gap Cards */}
+              <div className="md:hidden divide-y divide-slate-800/70">
+                {filteredGap.map((item) => {
+                  const meta = statusMeta(item.status);
+                  const detail = item.fails?.length
+                    ? item.fails.join('; ')
+                    : item.reason || (item.status === 'SKIP' ? 'Có tường & khoảng Gap' : 'Đạt ngưỡng lọc');
+                  const tags = item.market ? formatDexTags(item.market) : [];
+                  return (
+                    <div
+                      key={item.mint}
+                      onClick={() => onSelectSignal(item)}
+                      className="p-3.5 space-y-2 active:bg-slate-800/40 cursor-pointer"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-semibold text-slate-100 truncate">
+                              ${item.symbol}
+                            </span>
+                            <span className={`text-xs font-mono font-medium ${meta.textClass}`}>
+                              {meta.label}
+                            </span>
+                          </div>
+                          <div className="text-xs font-mono text-slate-400 mt-0.5">
+                            {shortAddr(item.mint)}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono tabular-nums shrink-0">
+                          <div className="text-xs font-semibold text-slate-100">
+                            Điểm {item.score}
+                          </div>
+                          <div className="text-[11px] text-amber-300/90">
+                            {fmtTimeRemaining(item.expiresAt)}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono text-slate-300 tabular-nums">
+                        <span className="text-emerald-300 font-semibold">
+                          Gap {item.wall?.gapPct != null ? `+${item.wall.gapPct.toFixed(0)}%` : '—'}
+                        </span>
+                        <span className="text-slate-600">·</span>
+                        <span>
+                          Tường {item.wall?.wallPct != null ? `${item.wall.wallPct.toFixed(1)}%` : '—'}
+                        </span>
+                        {item.wall?.dexType && (
+                          <>
+                            <span className="text-slate-600">·</span>
+                            <span className="text-emerald-400">
+                              {item.wall.dexType === 'raydium-clmm' ? 'CLMM' : 'DLMM'}
+                            </span>
+                          </>
+                        )}
+                        <span className="text-slate-600">·</span>
+                        <span>
+                          {fmtUsd(item.market?.mc)} / {fmtUsd(item.market?.liqUsd)}
+                        </span>
+                      </div>
+
+                      {tags.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono">
+                          {tags.map((tag, idx) => (
+                            <span key={tag.text} className={tag.cls}>
+                              {idx > 0 ? `· ${tag.text}` : tag.text}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <p className="text-xs text-slate-300 leading-relaxed">{detail}</p>
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <a
+                          href={debotUrl(item.mint)}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="min-h-[36px] inline-flex items-center gap-1.5 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                        >
+                          <span>Mở debot.ai</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectSignal(item);
+                            }}
+                            className="min-h-[36px] px-2.5 py-1.5 text-xs font-medium text-slate-200 border border-slate-700 hover:border-slate-500 rounded-md cursor-pointer"
+                          >
+                            Chi tiết
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onInspectMint(item.mint);
+                            }}
+                            className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-emerald-300 border border-emerald-500/40 rounded-md hover:border-emerald-400 cursor-pointer"
+                          >
+                            Phân tích CA
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Saved Gap Table */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-800/80 text-xs text-slate-400">
+                      <th className="py-3 px-4 font-medium">Token</th>
+                      <th className="py-3 px-3 font-medium">Trạng thái</th>
+                      <th className="py-3 px-3 font-medium text-right">Điểm</th>
+                      <th className="py-3 px-3 font-medium text-right">Gap / Tường</th>
+                      <th className="py-3 px-3 font-medium text-right">MC / LP</th>
+                      <th className="py-3 px-3 font-medium">Ghi chú / Lý do</th>
+                      <th className="py-3 px-3 font-medium text-right">Lưu còn</th>
+                      <th className="py-3 px-4 font-medium text-right">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 text-xs">
+                    {filteredGap.map((item) => {
+                      const meta = statusMeta(item.status);
+                      const detail = item.fails?.length
+                        ? item.fails.join('; ')
+                        : item.reason || (item.status === 'SKIP' ? 'Có tường & khoảng Gap' : 'Đạt ngưỡng lọc');
+                      const tags = item.market ? formatDexTags(item.market) : [];
+                      return (
+                        <tr
+                          key={item.mint}
+                          onClick={() => onSelectSignal(item)}
+                          className="hover:bg-slate-800/40 transition-colors cursor-pointer"
+                        >
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-slate-100">${item.symbol}</div>
+                            <div className="font-mono text-slate-400 mt-0.5">{shortAddr(item.mint)}</div>
+                            {tags.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-x-1.5 text-[11px] font-mono mt-0.5">
+                                {tags.map((tag, idx) => (
+                                  <span key={tag.text} className={tag.cls}>
+                                    {idx > 0 ? `· ${tag.text}` : tag.text}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <a
+                              href={debotUrl(item.mint)}
+                              target="_blank"
+                              rel="noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-0.5"
+                            >
+                              <span>Mở debot.ai</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <span className={`font-mono font-medium ${meta.textClass}`}>{meta.label}</span>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-100 tabular-nums">
+                            {item.score}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            <span className="text-emerald-300 font-semibold">
+                              {item.wall?.gapPct != null ? `+${item.wall.gapPct.toFixed(0)}%` : '—'}
+                            </span>
+                            <span className="text-slate-600 mx-1">/</span>
+                            <span className="text-slate-300">
+                              {item.wall?.wallPct != null ? `${item.wall.wallPct.toFixed(1)}%` : '—'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
+                            {fmtUsd(item.market?.mc)} / {fmtUsd(item.market?.liqUsd)}
+                          </td>
+                          <td className="py-3 px-3 text-slate-300 max-w-xs">{detail}</td>
+                          <td className="py-3 px-3 text-right font-mono text-amber-300/90 tabular-nums whitespace-nowrap">
+                            {fmtTimeRemaining(item.expiresAt)}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onInspectMint(item.mint);
+                              }}
+                              className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                            >
+                              Phân tích CA
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )
+        ) : filter === 'RECENT' ? (
           filteredRecent.length === 0 ? (
             <div className="p-6 sm:p-10 text-center">
               <p className="text-sm text-slate-300 font-medium">
@@ -353,6 +594,15 @@ export function SignalsTable({
                 >
                   {scanning ? 'Đang quét...' : 'Chạy vòng quét ngay'}
                 </button>
+                {gapSaved.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setFilter('GAP')}
+                    className="min-h-[40px] px-4 py-2 text-xs font-medium border border-emerald-500/40 hover:border-emerald-400 text-emerald-300 rounded-md transition-colors cursor-pointer"
+                  >
+                    Xem {gapSaved.length} ca có Gap (3 ngày)
+                  </button>
+                )}
                 {recentEvaluations.length > 0 && (
                   <button
                     type="button"

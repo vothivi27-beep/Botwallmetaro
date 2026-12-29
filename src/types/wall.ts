@@ -97,6 +97,7 @@ export interface WallSignalRecord {
   at?: string;
   firstSeen?: string;
   updatedAt?: string;
+  expiresAt?: string;
 }
 
 export interface WatchItem {
@@ -220,4 +221,5 @@ export interface OverviewResponse {
   watching: WatchItem[];
   events: WallEventRecord[];
   recentEvaluations?: RecentEvaluation[];
+  gapSaved?: WallSignalRecord[];
 }
