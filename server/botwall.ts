@@ -5,6 +5,7 @@ import type {
   DiscoverCandidate,
   MarketMetrics,
   OverviewResponse,
+  RecentEvaluation,
   RuntimeFilterConfig,
   SignalStatus,
   TradePlan,
@@ -105,22 +106,22 @@ export const runtimeCfg: RuntimeFilterConfig = {
   dailyCreditBudget: num('HELIUS_DAILY_CREDIT_BUDGET', 26000),
   scanEverySec: num('SCAN_EVERY_SEC', 150),
   watchEverySec: num('WATCH_EVERY_SEC', 120),
-  maxLookups: num('MAX_LOOKUPS_PER_CYCLE', 6),
-  minLiqUsd: num('MIN_LIQ_USD', 15000),
-  minMcUsd: num('MIN_MC_USD', 60000),
-  maxMcUsd: num('MAX_MC_USD', 3000000),
-  minAgeMin: num('MIN_AGE_MIN', 10),
-  maxAgeMin: num('MAX_AGE_MIN', 1440),
-  minVolH1: num('MIN_VOL_H1_USD', 5000),
-  minBs: num('MIN_BUY_SELL_H1', 1.0),
-  minChg5m: num('MIN_CHG_5M', -8),
-  minWallPct: num('MIN_WALL_PCT', 3),
-  minGapPct: num('MIN_GAP_PCT', 20),
-  maxGapPct: num('MAX_GAP_PCT', 150),
+  maxLookups: num('MAX_LOOKUPS_PER_CYCLE', 8),
+  minLiqUsd: num('MIN_LIQ_USD', 8000),
+  minMcUsd: num('MIN_MC_USD', 30000),
+  maxMcUsd: num('MAX_MC_USD', 10000000),
+  minAgeMin: num('MIN_AGE_MIN', 3),
+  maxAgeMin: num('MAX_AGE_MIN', 4320),
+  minVolH1: num('MIN_VOL_H1_USD', 2500),
+  minBs: num('MIN_BUY_SELL_H1', 0.85),
+  minChg5m: num('MIN_CHG_5M', -12),
+  minWallPct: num('MIN_WALL_PCT', 2),
+  minGapPct: num('MIN_GAP_PCT', 12),
+  maxGapPct: num('MAX_GAP_PCT', 180),
   tpBufferPct: num('TP_BUFFER_PCT', 3),
   slPct: num('SL_PCT', 12),
-  minRr: num('MIN_RR', 1.5),
-  minScore: num('MIN_SCORE', 65),
+  minRr: num('MIN_RR', 1.2),
+  minScore: num('MIN_SCORE', 55),
   requireKnownQuote: bool('REQUIRE_KNOWN_QUOTE', true),
   requireNoFreeze: bool('REQUIRE_NO_FREEZE', true),
   requireNoMint: bool('REQUIRE_NO_MINT', false),
@@ -294,6 +295,7 @@ const state = {
   watch: new Map<string, InternalWatchItem>(),
   latest: new Map<string, WallSignalRecord>(),
   events: [] as WallEventRecord[],
+  recentEvaluations: [] as RecentEvaluation[],
   mintCache: new Map<
     string,
     { raw: bigint; decimals: number; mintAuthority: string | null; freezeAuthority: string | null; at: number }
@@ -1119,13 +1121,19 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
 }
 
 // ─────────────────────────────── PHÁT HIỆN CA ────────────────────────────────
+const isDlmmDex = (dex: string) => dex === 'meteora' || /dlmm/i.test(dex);
+
 export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCandidate[]> {
   if (!forceRefresh && Date.now() - state.discoverCache.at < 45000 && state.discoverCache.items.length > 0) {
     return state.discoverCache.items;
   }
   const feeds = isThrottled()
-    ? ['/networks/solana/new_pools?page=1', '/networks/solana/trending_pools?page=1']
-    : ['/networks/solana/new_pools?page=1', '/networks/solana/new_pools?page=2', '/networks/solana/trending_pools?page=1'];
+    ? ['/networks/solana/dexes/meteora/pools?page=1', '/networks/solana/trending_pools?page=1']
+    : [
+        '/networks/solana/dexes/meteora/pools?page=1',
+        '/networks/solana/new_pools?page=1',
+        '/networks/solana/trending_pools?page=1',
+      ];
 
   const byMint = new Map<string, DiscoverCandidate>();
   for (const f of feeds) {
@@ -1140,7 +1148,7 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
       const p = parseGtPool(raw);
       const mint = memeMintOf(p);
       if (!mint || !p.address) continue;
-      const directMeteora = /meteora/i.test(p.dex);
+      const directMeteora = isDlmmDex(p.dex);
       const isNewPool = directMeteora && !state.seenPools.has(p.address);
       const ageMin = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
       const h1 = p.tx.h1;
@@ -1175,8 +1183,13 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
 
 async function discoverForScan() {
   const feeds = isThrottled()
-    ? ['/networks/solana/new_pools?page=1', '/networks/solana/trending_pools?page=1']
-    : ['/networks/solana/new_pools?page=1', '/networks/solana/new_pools?page=2', '/networks/solana/trending_pools?page=1'];
+    ? ['/networks/solana/dexes/meteora/pools?page=1', '/networks/solana/trending_pools?page=1']
+    : [
+        '/networks/solana/dexes/meteora/pools?page=1',
+        '/networks/solana/dexes/meteora/pools?page=2',
+        '/networks/solana/new_pools?page=1',
+        '/networks/solana/trending_pools?page=1',
+      ];
   const cands = new Map<string, { mint: string; direct: boolean; isNewPool: boolean; vol1h: number }>();
   for (const f of feeds) {
     let data: unknown[] = [];
@@ -1190,15 +1203,16 @@ async function discoverForScan() {
       const p = parseGtPool(raw);
       const mint = memeMintOf(p);
       if (!mint || !p.address) continue;
-      const direct = /meteora/i.test(p.dex);
+      const age = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
+      if (p.liqUsd < runtimeCfg.minLiqUsd) continue;
+      if (p.mc && (p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd)) continue;
+      if (age != null && (age < runtimeCfg.minAgeMin || age > runtimeCfg.maxAgeMin)) continue;
+      if (p.vol.h1 < runtimeCfg.minVolH1) continue;
+
+      const direct = isDlmmDex(p.dex);
       const isNewPool = direct && !state.seenPools.has(p.address);
       if (direct) state.seenPools.add(p.address);
-      if (!direct) {
-        const age = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
-        if (p.liqUsd < runtimeCfg.minLiqUsd) continue;
-        if (p.mc && (p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd)) continue;
-        if (age != null && (age < runtimeCfg.minAgeMin || age > runtimeCfg.maxAgeMin)) continue;
-      }
+
       const prev = cands.get(mint) || { mint, direct: false, isNewPool: false, vol1h: 0 };
       prev.direct = prev.direct || direct;
       prev.isNewPool = prev.isNewPool || isNewPool;
@@ -1209,7 +1223,7 @@ async function discoverForScan() {
   const now = Date.now();
   return [...cands.values()]
     .filter((c) => c.isNewPool || now - (state.seen.get(c.mint) || 0) > ENV_CFG.recheckMin * 60000)
-    .sort((a, b) => Number(b.isNewPool) - Number(a.isNewPool) || Number(b.direct) - Number(a.direct) || b.vol1h - a.vol1h);
+    .sort((a, b) => Number(b.direct) - Number(a.direct) || Number(b.isNewPool) - Number(a.isNewPool) || b.vol1h - a.vol1h);
 }
 
 async function publish(r: WallSignalRecord) {
@@ -1279,6 +1293,22 @@ export async function scanCycle(): Promise<{ scanned: number; candidates: number
       try {
         const r = await evaluateMint(c.mint);
         state.seen.set(c.mint, Date.now());
+        state.recentEvaluations = [
+          {
+            mint: r.mint,
+            symbol: r.symbol,
+            status: r.status,
+            score: r.score,
+            reason: r.reason,
+            fails: r.fails,
+            mc: r.market?.mc,
+            liqUsd: r.market?.liqUsd,
+            gapPct: r.wall?.gapPct ?? null,
+            wallPct: r.wall?.wallPct ?? null,
+            at: new Date().toISOString(),
+          },
+          ...state.recentEvaluations.filter((x) => x.mint !== r.mint),
+        ].slice(0, 30);
         await publish(r);
       } catch (e: unknown) {
         state.stats.errors++;
@@ -1482,6 +1512,7 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
       ? [...state.watch.values()].map((w) => ({ ...w, flags: [...w.flags] }))
       : [],
     events: canReadData ? state.events.slice(0, 60) : [],
+    recentEvaluations: canReadData ? state.recentEvaluations : [],
   };
 }
 

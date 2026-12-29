@@ -163,6 +163,20 @@ export interface DiscoverCandidate {
   bs: number;
 }
 
+export interface RecentEvaluation {
+  mint: string;
+  symbol: string;
+  status: SignalStatus;
+  score: number;
+  reason?: string;
+  fails?: string[];
+  mc?: number;
+  liqUsd?: number;
+  gapPct?: number | null;
+  wallPct?: number | null;
+  at: string;
+}
+
 export interface OverviewResponse {
   ok: boolean;
   uptimeSec: number;
@@ -188,4 +202,5 @@ export interface OverviewResponse {
   signals: WallSignalRecord[];
   watching: WatchItem[];
   events: WallEventRecord[];
+  recentEvaluations?: RecentEvaluation[];
 }

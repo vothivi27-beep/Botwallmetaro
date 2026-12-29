@@ -431,6 +431,7 @@ export default function App() {
             {tab === 'signals' && overview && (
               <SignalsTable
                 signals={overview.signals}
+                recentEvaluations={overview.recentEvaluations ?? []}
                 discoverItems={discoverItems}
                 discoverLoading={discoverLoading}
                 heliusReady={overview.integrations.heliusRpc}
