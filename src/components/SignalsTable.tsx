@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
-import { RefreshCw, Search } from 'lucide-react';
+import { ExternalLink, RefreshCw, Search } from 'lucide-react';
 import type { DiscoverCandidate, WallSignalRecord } from '../types/wall';
-import { fmtAgeMin, fmtRelativeTime, fmtUsd, shortAddr, statusMeta } from '../utils/format';
+import { debotUrl, fmtAgeMin, fmtRelativeTime, fmtUsd, shortAddr, statusMeta } from '../utils/format';
 
 interface SignalsTableProps {
   signals: WallSignalRecord[];
@@ -148,6 +148,16 @@ export function SignalsTable({
                       <td className="py-3 px-4">
                         <div className="font-semibold text-slate-100">${s.symbol}</div>
                         <div className="font-mono text-slate-400 mt-0.5">{shortAddr(s.mint)}</div>
+                        <a
+                          href={debotUrl(s.mint)}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-1"
+                        >
+                          <span>Mở debot.ai</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         <span className={`font-mono font-medium ${meta.textClass}`}>{meta.label}</span>
@@ -257,9 +267,20 @@ export function SignalsTable({
                 {discoverItems.slice(0, 18).map((item) => (
                   <tr key={`${item.mint}-${item.poolAddress}`} className="hover:bg-slate-800/30">
                     <td className="py-2.5 px-4">
-                      <span className="font-semibold text-slate-100">${item.symbol}</span>
-                      <span className="text-slate-600 mx-1.5">·</span>
-                      <span className="font-mono text-slate-400">{shortAddr(item.mint)}</span>
+                      <div>
+                        <span className="font-semibold text-slate-100">${item.symbol}</span>
+                        <span className="text-slate-600 mx-1.5">·</span>
+                        <span className="font-mono text-slate-400">{shortAddr(item.mint)}</span>
+                      </div>
+                      <a
+                        href={debotUrl(item.mint)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-0.5"
+                      >
+                        <span>Mở debot.ai</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
                     </td>
                     <td className="py-2.5 px-3 font-mono whitespace-nowrap">
                       <span className={item.directMeteora ? 'text-emerald-400' : 'text-slate-400'}>

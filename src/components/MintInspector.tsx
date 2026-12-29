@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Search } from 'lucide-react';
+import { ExternalLink, Search } from 'lucide-react';
 import type { DiscoverCandidate, WallSignalRecord } from '../types/wall';
-import { fmtAgeMin, fmtPrice, fmtUsd, shortAddr, statusMeta } from '../utils/format';
+import { debotUrl, fmtAgeMin, fmtPrice, fmtUsd, shortAddr, statusMeta } from '../utils/format';
 import { BinWallChart } from './BinWallChart';
 
 interface MintInspectorProps {
@@ -143,6 +143,15 @@ export function MintInspector({
                 ${result.symbol}
               </h3>
               <p className="text-xs font-mono text-slate-400 mt-0.5 break-all">{result.mint}</p>
+              <a
+                href={debotUrl(result.mint)}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-1.5"
+              >
+                <span>Mở trên app debot.ai</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
             </div>
 
             {result.plan && (

@@ -1000,7 +1000,7 @@ async function tg(text: string) {
 }
 
 const linksOf = (mint: string, pool: string) =>
-  `<a href="https://www.geckoterminal.com/solana/pools/${pool}">Chart</a> · <a href="https://dexscreener.com/solana/${mint}">DexS</a> · <a href="https://app.bubblemaps.io/sol/token/${mint}">Bubblemaps</a> · <a href="https://rugcheck.xyz/tokens/${mint}">RugCheck</a>\n<code>${mint}</code>`;
+  `<a href="https://debot.ai/token/solana/${mint}">DeBot</a> · <a href="https://www.geckoterminal.com/solana/pools/${pool}">Chart</a> · <a href="https://dexscreener.com/solana/${mint}">DexS</a> · <a href="https://app.bubblemaps.io/sol/token/${mint}">Bubblemaps</a> · <a href="https://rugcheck.xyz/tokens/${mint}">RugCheck</a>\n<code>${mint}</code>`;
 
 function signalMsg(r: WallSignalRecord) {
   const w = r.wall!;

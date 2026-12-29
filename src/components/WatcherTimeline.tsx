@@ -1,5 +1,6 @@
+import { ExternalLink } from 'lucide-react';
 import type { WallEventRecord, WatchItem } from '../types/wall';
-import { fmtPrice, fmtRelativeTime, shortAddr, statusMeta } from '../utils/format';
+import { debotUrl, fmtPrice, fmtRelativeTime, shortAddr, statusMeta } from '../utils/format';
 
 interface WatcherTimelineProps {
   watching: WatchItem[];
@@ -61,7 +62,19 @@ export function WatcherTimeline({
                   </div>
                 </div>
                 <div className="mt-2 flex items-center justify-between text-xs text-slate-500 font-mono">
-                  <span>Pool {shortAddr(w.pool)}</span>
+                  <div className="flex items-center gap-2">
+                    <span>Pool {shortAddr(w.pool)}</span>
+                    <span aria-hidden="true">·</span>
+                    <a
+                      href={debotUrl(w.mint)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                    >
+                      <span>debot.ai</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
                   <span>{w.flags.length ? `Cờ: ${w.flags.join(', ')}` : 'Đang giám sát'}</span>
                 </div>
               </div>
@@ -107,6 +120,15 @@ export function WatcherTimeline({
                         ${evt.symbol}
                       </button>
                       <span className="font-mono text-slate-500">{shortAddr(evt.mint)}</span>
+                      <a
+                        href={debotUrl(evt.mint)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                      >
+                        <span>debot.ai</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
                     </div>
                     {evt.detail && Object.keys(evt.detail).length > 0 && (
                       <div className="text-xs font-mono text-slate-400 mt-1 truncate">

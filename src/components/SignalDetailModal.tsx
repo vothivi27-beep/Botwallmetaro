@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Check, Copy, ExternalLink, X } from 'lucide-react';
 import type { WallSignalRecord } from '../types/wall';
-import { fmtAgeMin, fmtPrice, fmtRelativeTime, fmtUsd, shortAddr, statusMeta } from '../utils/format';
+import { debotUrl, fmtAgeMin, fmtPrice, fmtRelativeTime, fmtUsd, shortAddr, statusMeta } from '../utils/format';
 import { BinWallChart } from './BinWallChart';
 
 interface SignalDetailModalProps {
@@ -72,6 +72,15 @@ export function SignalDetailModal({
                 <span>{copiedMint ? 'Đã chép' : 'Copy CA'}</span>
               </button>
             </div>
+            <a
+              href={debotUrl(signal.mint)}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-1.5"
+            >
+              <span>Mở trên app debot.ai</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -251,6 +260,15 @@ export function SignalDetailModal({
 
         {/* External Links */}
         <div className="flex flex-wrap items-center gap-3 border-t border-slate-800 pt-4 text-xs">
+          <a
+            href={debotUrl(signal.mint)}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-emerald-500/50 text-emerald-300 hover:border-emerald-400 transition-colors"
+          >
+            <span>debot.ai</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
           {w?.pool && (
             <a
               href={`https://www.geckoterminal.com/solana/pools/${w.pool}`}

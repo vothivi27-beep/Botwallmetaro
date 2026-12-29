@@ -71,3 +71,7 @@ export function statusMeta(status: SignalStatus | string): {
       return { label: 'SKIP · Loại', textClass: 'text-slate-400' };
   }
 }
+
+export function debotUrl(mint: string): string {
+  return `https://debot.ai/token/solana/${encodeURIComponent(mint)}`;
+}
