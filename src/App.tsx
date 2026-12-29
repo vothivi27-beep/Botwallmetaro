@@ -181,6 +181,7 @@ export default function App() {
     const data = (await res.json()) as { error?: string };
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     await fetchOverview();
+    void fetchDiscover(true);
   };
 
   const openInspectorForMint = (mint: string) => {

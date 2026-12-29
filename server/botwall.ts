@@ -1482,13 +1482,18 @@ const clampNum = (v: unknown, min: number, max: number, fallback: number): numbe
 };
 
 export function updateRuntimeConfig(patch: Record<string, unknown>): RuntimeFilterConfig {
+  const nextMinMc = 'minMcUsd' in patch ? clampNum(patch.minMcUsd, 0, 100000000, runtimeCfg.minMcUsd) : runtimeCfg.minMcUsd;
+  const nextMaxMc = 'maxMcUsd' in patch ? clampNum(patch.maxMcUsd, 1000, 500000000, runtimeCfg.maxMcUsd) : runtimeCfg.maxMcUsd;
+  if (nextMinMc > nextMaxMc) {
+    throw new Error('MC tối thiểu không được lớn hơn MC tối đa.');
+  }
   if ('dailyCreditBudget' in patch) runtimeCfg.dailyCreditBudget = clampNum(patch.dailyCreditBudget, 1000, 100000, runtimeCfg.dailyCreditBudget);
   if ('scanEverySec' in patch) runtimeCfg.scanEverySec = clampNum(patch.scanEverySec, 30, 3600, runtimeCfg.scanEverySec);
   if ('watchEverySec' in patch) runtimeCfg.watchEverySec = clampNum(patch.watchEverySec, 30, 3600, runtimeCfg.watchEverySec);
   if ('maxLookups' in patch) runtimeCfg.maxLookups = clampNum(patch.maxLookups, 1, 30, runtimeCfg.maxLookups);
   if ('minLiqUsd' in patch) runtimeCfg.minLiqUsd = clampNum(patch.minLiqUsd, 0, 10000000, runtimeCfg.minLiqUsd);
-  if ('minMcUsd' in patch) runtimeCfg.minMcUsd = clampNum(patch.minMcUsd, 0, 100000000, runtimeCfg.minMcUsd);
-  if ('maxMcUsd' in patch) runtimeCfg.maxMcUsd = clampNum(patch.maxMcUsd, 1000, 500000000, runtimeCfg.maxMcUsd);
+  runtimeCfg.minMcUsd = nextMinMc;
+  runtimeCfg.maxMcUsd = nextMaxMc;
   if ('minAgeMin' in patch) runtimeCfg.minAgeMin = clampNum(patch.minAgeMin, 0, 10000, runtimeCfg.minAgeMin);
   if ('maxAgeMin' in patch) runtimeCfg.maxAgeMin = clampNum(patch.maxAgeMin, 5, 100000, runtimeCfg.maxAgeMin);
   if ('minVolH1' in patch) runtimeCfg.minVolH1 = clampNum(patch.minVolH1, 0, 10000000, runtimeCfg.minVolH1);

@@ -137,8 +137,12 @@ async function createApp() {
       res.status(400).json({ error: 'Payload cấu hình không hợp lệ.' });
       return;
     }
-    const updated = updateRuntimeConfig(req.body as Record<string, unknown>);
-    res.json({ ok: true, config: updated });
+    try {
+      const updated = updateRuntimeConfig(req.body as Record<string, unknown>);
+      res.json({ ok: true, config: updated });
+    } catch (e: unknown) {
+      res.status(400).json({ error: (e as Error).message });
+    }
   });
 
   if (process.env.NODE_ENV !== 'production') {
