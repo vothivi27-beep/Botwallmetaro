@@ -350,6 +350,8 @@ const state = {
   dexTagCache: { at: 0, tags: new Map<string, DexPaidTags>() },
   dexTokenCache: new Map<string, DexTokenSnapshot>(),
   gtRawCache: { at: 0, throttled: false, pools: [] as ParsedGtPool[] },
+  gtFeedCache: new Map<string, { at: number; pools: ParsedGtPool[] }>(),
+  gtRotateIdx: 0,
   discoverRolling: new Map<string, { item: DiscoverCandidate; seenAt: number }>(),
   discoverCache: { at: 0, items: [] as DiscoverCandidate[] },
   lastScan: null as string | null,
@@ -644,6 +646,7 @@ function pruneState() {
   pruneMap(state.mintCache, 500, ENV_CFG.mintCacheMin * 60000, (v) => v.at);
   pruneMap(state.poolCache, 80, ENV_CFG.poolCacheMin * 60000, (v) => v.at);
   pruneMap(state.dexTokenCache, 300, 5 * 60000, (v) => v.at);
+  pruneMap(state.gtFeedCache, 20, 15 * 60000, (v) => v.at);
   while (state.seenPools.size > 3000) {
     const first = state.seenPools.values().next().value;
     if (first === undefined) break;
@@ -1616,12 +1619,16 @@ function dsPairToPool(p: DsPairRaw): ParsedGtPool {
   const labels = Array.isArray(p.labels) ? p.labels : [];
   const labelStr = labels.join('-').toLowerCase();
   const baseDex = String(p.dexId || '').toLowerCase();
-  const dex =
-    baseDex === 'raydium' && labelStr.includes('clmm')
-      ? 'raydium-clmm'
-      : baseDex === 'meteora' && labelStr.includes('dlmm')
-        ? 'meteora-dlmm'
-        : baseDex || 'unknown';
+  let dex = baseDex || 'unknown';
+  if (baseDex === 'raydium') {
+    if (labelStr.includes('clmm')) dex = 'raydium-clmm';
+    else if (labelStr.includes('launchlab')) dex = 'raydium-launchlab';
+    else if (labelStr.includes('cpmm')) dex = 'raydium-cpmm';
+  } else if (baseDex === 'meteora') {
+    if (labelStr.includes('dlmm')) dex = 'meteora-dlmm';
+    else if (labelStr.includes('dbc')) dex = 'meteora-dbc';
+    else if (labelStr.includes('damm') || labelStr.includes('dynamic')) dex = 'meteora-damm-v2';
+  }
   const buys = n(p.txns?.h1?.buys);
   const sells = n(p.txns?.h1?.sells);
   return {
@@ -1664,17 +1671,29 @@ async function fetchDexScreenerDiscovery(): Promise<{
     priorityMints.push(m);
   };
 
-  const [boostsRes, topBoostsRes, profilesRes, adsRes, ctoRes, searchSolRes, searchPumpRes, searchMetRes] =
-    await Promise.allSettled([
-      fetchJson('https://api.dexscreener.com/token-boosts/latest/v1', {}, 10000),
-      fetchJson('https://api.dexscreener.com/token-boosts/top/v1', {}, 10000),
-      fetchJson('https://api.dexscreener.com/token-profiles/latest/v1', {}, 10000),
-      fetchJson('https://api.dexscreener.com/ads/latest/v1', {}, 10000),
-      fetchJson('https://api.dexscreener.com/community-takeovers/latest/v1', {}, 10000),
-      fetchJson('https://api.dexscreener.com/latest/dex/search?q=SOL', {}, 10000),
-      fetchJson('https://api.dexscreener.com/latest/dex/search?q=pump', {}, 10000),
-      fetchJson('https://api.dexscreener.com/latest/dex/search?q=meteora', {}, 10000),
-    ]);
+  const [
+    boostsRes,
+    topBoostsRes,
+    profilesRes,
+    adsRes,
+    ctoRes,
+    searchSolRes,
+    searchPumpRes,
+    searchMetRes,
+    searchPumpSwapRes,
+    searchRayRes,
+  ] = await Promise.allSettled([
+    fetchJson('https://api.dexscreener.com/token-boosts/latest/v1', {}, 10000),
+    fetchJson('https://api.dexscreener.com/token-boosts/top/v1', {}, 10000),
+    fetchJson('https://api.dexscreener.com/token-profiles/latest/v1', {}, 10000),
+    fetchJson('https://api.dexscreener.com/ads/latest/v1', {}, 10000),
+    fetchJson('https://api.dexscreener.com/community-takeovers/latest/v1', {}, 10000),
+    fetchJson('https://api.dexscreener.com/latest/dex/search?q=SOL', {}, 10000),
+    fetchJson('https://api.dexscreener.com/latest/dex/search?q=pump', {}, 10000),
+    fetchJson('https://api.dexscreener.com/latest/dex/search?q=meteora', {}, 10000),
+    fetchJson('https://api.dexscreener.com/latest/dex/search?q=pumpswap', {}, 10000),
+    fetchJson('https://api.dexscreener.com/latest/dex/search?q=raydium', {}, 10000),
+  ]);
 
   for (const res of [boostsRes, topBoostsRes]) {
     if (res.status === 'fulfilled' && Array.isArray(res.value)) {
@@ -1724,7 +1743,7 @@ async function fetchDexScreenerDiscovery(): Promise<{
     }
   };
 
-  for (const sRes of [searchSolRes, searchPumpRes, searchMetRes]) {
+  for (const sRes of [searchSolRes, searchPumpRes, searchMetRes, searchPumpSwapRes, searchRayRes]) {
     if (sRes.status === 'fulfilled' && sRes.value && typeof sRes.value === 'object') {
       const pairs = (sRes.value as { pairs?: DsPairRaw[] }).pairs ?? [];
       for (const pair of pairs) addPair(pair);
@@ -1882,9 +1901,9 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
     }
   }
 
-  const cand = pools
-    .filter((p) => /meteora/i.test(p.dex) || (runtimeCfg.enableRaydiumClmm && /raydium/i.test(p.dex)))
-    .map((p) => p.address);
+  const isWallCandidateDex = (dex: string) =>
+    isDlmmDex(dex) || (runtimeCfg.enableRaydiumClmm && /^raydium(-clmm)?$/i.test(dex));
+  const cand = pools.filter((p) => isWallCandidateDex(p.dex)).map((p) => p.address);
   cand.forEach((a) => state.seenPools.add(a));
   if (!cand.length) {
     return {
@@ -1892,8 +1911,14 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
       symbol,
       score: 0,
       status: 'SKIP',
-      reason: runtimeCfg.enableRaydiumClmm ? 'chưa có pool Meteora/Raydium' : 'chưa có pool Meteora',
-      fails: [runtimeCfg.enableRaydiumClmm ? 'chưa có pool Meteora/Raydium' : 'chưa có pool Meteora'],
+      reason: runtimeCfg.enableRaydiumClmm
+        ? 'chưa có pool Meteora DLMM hoặc Raydium CLMM'
+        : 'chưa có pool Meteora DLMM',
+      fails: [
+        runtimeCfg.enableRaydiumClmm
+          ? 'chưa có pool Meteora DLMM hoặc Raydium CLMM'
+          : 'chưa có pool Meteora DLMM',
+      ],
       market,
     };
   }
@@ -2013,33 +2038,62 @@ async function fetchGtDiscoveryPools(forceRefresh = false): Promise<ParsedGtPool
     return state.gtRawCache.pools;
   }
 
-  const feeds = throttled
+  const coreFeeds = throttled
     ? [
         '/networks/solana/dexes/meteora/pools?page=1',
         '/networks/solana/dexes/raydium-clmm/pools?page=1',
-        '/networks/solana/trending_pools?page=1',
+        '/networks/solana/dexes/pumpswap/pools?page=1',
       ]
     : [
         '/networks/solana/dexes/meteora/pools?page=1',
-        '/networks/solana/dexes/meteora/pools?page=2',
         '/networks/solana/dexes/raydium-clmm/pools?page=1',
-        '/networks/solana/dexes/raydium/pools?page=1',
-        '/networks/solana/new_pools?page=1',
+        '/networks/solana/dexes/pumpswap/pools?page=1',
         '/networks/solana/trending_pools?page=1',
-        '/networks/solana/trending_pools?page=2',
+        '/networks/solana/new_pools?page=1',
       ];
 
+  const secondaryPool = [
+    '/networks/solana/dexes/meteora-dbc/pools?page=1',
+    '/networks/solana/dexes/meteora-damm-v2/pools?page=1',
+    '/networks/solana/dexes/raydium-launchlab/pools?page=1',
+    '/networks/solana/dexes/raydium/pools?page=1',
+    '/networks/solana/dexes/meteora/pools?page=2',
+    '/networks/solana/dexes/meteora-dlmm-pro/pools?page=1',
+    '/networks/solana/trending_pools?page=2',
+  ];
+
+  const rotateCount = throttled ? 0 : 2;
+  const freshSecondary: string[] = [];
+  for (let i = 0; i < rotateCount; i++) {
+    const idx = (state.gtRotateIdx + i) % secondaryPool.length;
+    freshSecondary.push(secondaryPool[idx]);
+  }
+  if (!throttled) {
+    state.gtRotateIdx = (state.gtRotateIdx + rotateCount) % secondaryPool.length;
+  }
+
+  const feedsToFetch = [...coreFeeds, ...freshSecondary];
   const parsed: ParsedGtPool[] = [];
-  for (const f of feeds) {
-    let data: unknown[] = [];
+  const fetchedSet = new Set<string>();
+
+  for (const f of feedsToFetch) {
     try {
-      data = (await gt(f))?.data ?? [];
+      const data = (await gt(f))?.data ?? [];
+      const feedParsed = data.map(parseGtPool);
+      state.gtFeedCache.set(f, { at: Date.now(), pools: feedParsed });
+      parsed.push(...feedParsed);
+      fetchedSet.add(f);
     } catch (e: unknown) {
       log(`feed ${f} lỗi: ${(e as Error).message}`);
-      continue;
     }
-    for (const raw of data) {
-      parsed.push(parseGtPool(raw));
+  }
+
+  const secCutoff = Date.now() - 10 * 60000;
+  for (const f of secondaryPool) {
+    if (fetchedSet.has(f)) continue;
+    const cached = state.gtFeedCache.get(f);
+    if (cached && cached.at >= secCutoff) {
+      parsed.push(...cached.pools);
     }
   }
 
@@ -2389,15 +2443,22 @@ export async function scanCycle(): Promise<{ scanned: number; candidates: number
     state.lastScan = new Date().toISOString();
     state.lastError = null;
     const cap = isThrottled() ? Math.max(2, Math.floor(runtimeCfg.maxLookups / 2)) : runtimeCfg.maxLookups;
-    log(`scan: ${cands.length} ứng viên (tối đa ${cap} · credits ${state.credits.today}/${runtimeCfg.dailyCreditBudget})`);
+    const maxInspect = isThrottled() ? cap : cap + 6;
+    log(`scan: ${cands.length} ứng viên (tối đa ${cap} RPC / ${maxInspect} kiểm tra · credits ${state.credits.today}/${runtimeCfg.dailyCreditBudget})`);
 
-    let done = 0;
+    let rpcDone = 0;
+    let inspected = 0;
     for (const c of cands) {
-      if (done >= cap || isBudgetExhausted()) break;
-      done++;
-      state.stats.lookups++;
+      if (rpcDone >= cap || inspected >= maxInspect || isBudgetExhausted()) break;
+      inspected++;
+      const rpcBefore = state.credits.rpcCallsToday;
       try {
         const r = await evaluateMint(c.mint);
+        const usedRpc = state.credits.rpcCallsToday > rpcBefore;
+        if (usedRpc) {
+          rpcDone++;
+          state.stats.lookups++;
+        }
         state.seen.set(c.mint, Date.now());
         state.recentEvaluations = [
           {
@@ -2424,12 +2485,13 @@ export async function scanCycle(): Promise<{ scanned: number; candidates: number
         ].slice(0, 30);
         await publish(r);
       } catch (e: unknown) {
+        if (state.credits.rpcCallsToday > rpcBefore) rpcDone++;
         state.stats.errors++;
         state.lastError = (e as Error).message;
         log(`evaluate ${c.mint.slice(0, 6)}… lỗi: ${(e as Error).message}`);
       }
     }
-    return { scanned: done, candidates: cands.length };
+    return { scanned: rpcDone || inspected, candidates: cands.length };
   } finally {
     state.scanInFlight = false;
   }

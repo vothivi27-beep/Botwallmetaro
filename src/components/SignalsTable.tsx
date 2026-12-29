@@ -18,7 +18,7 @@ interface SignalsTableProps {
 }
 
 type StatusFilter = 'ALL' | 'SIGNAL' | 'WATCH' | 'GAP' | 'CLOSED' | 'RECENT';
-type FeedFilter = 'ALL' | 'WALL_DEX' | 'RAYDIUM' | 'DEX_PAID' | 'BOOST' | 'PUMP_KEY';
+type FeedFilter = 'ALL' | 'WALL_DEX' | 'PUMPSWAP' | 'RAYDIUM' | 'DEX_PAID' | 'BOOST' | 'PUMP_KEY';
 
 function formatDexTags(item: {
   dexPaid?: boolean;
@@ -91,6 +91,7 @@ export function SignalsTable({
   const filteredFeed = useMemo(() => {
     return discoverItems.filter((item) => {
       if (feedFilter === 'WALL_DEX') return item.directMeteora || Boolean(item.hasRaydiumClmm);
+      if (feedFilter === 'PUMPSWAP') return /pumpswap/i.test(item.dex);
       if (feedFilter === 'RAYDIUM') return /raydium/i.test(item.dex) || Boolean(item.hasRaydiumClmm);
       if (feedFilter === 'DEX_PAID') return Boolean(item.dexPaid || item.dexAd || item.dexBar || item.dexCto);
       if (feedFilter === 'BOOST') return (item.boostAmount ?? 0) > 0;
@@ -801,7 +802,7 @@ export function SignalsTable({
                 Nguồn Solana trực tiếp
               </h2>
               <p className="text-xs text-slate-400 mt-0.5 truncate sm:whitespace-normal">
-                GeckoTerminal (trang 1–2) + DexScreener (Top Boost, Paid, Ad) · đã lọc Vol 1h ≥ $300.
+                PumpSwap · Meteora (DLMM, DBC, DAMM v2) · Raydium (CLMM, LaunchLab) · DexScreener · Vol 1h ≥ $300.
               </p>
             </div>
             <button
@@ -820,6 +821,7 @@ export function SignalsTable({
               [
                 ['ALL', `Tất cả (${discoverItems.length})`],
                 ['WALL_DEX', 'DLMM / CLMM'],
+                ['PUMPSWAP', 'PumpSwap'],
                 ['RAYDIUM', 'Raydium'],
                 ['DEX_PAID', 'Dex Paid / Ad'],
                 ['BOOST', 'Boost'],
