@@ -98,7 +98,7 @@ export const ENV_CFG = {
   mintCacheMin: num('MINT_CACHE_MIN', 15),
   frontCumPct: num('FRONT_CUM_PCT', 0.2),
   scanRangePct: num('SCAN_RANGE_PCT', 400),
-  maxBins: num('MAX_BINS', 1000),
+  maxBins: num('MAX_BINS', 4000),
   nearFrontPct: num('NEAR_FRONT_PCT', 4),
   watchTtlMin: num('WATCH_TTL_MIN', 180),
   watchMax: num('WATCH_MAX', 15),
@@ -1627,7 +1627,8 @@ function dsPairToPool(p: DsPairRaw): ParsedGtPool {
     else if (labelStr.includes('launchlab')) dex = 'raydium-launchlab';
     else if (labelStr.includes('cpmm')) dex = 'raydium-cpmm';
   } else if (baseDex === 'meteora') {
-    if (labelStr.includes('dlmm')) dex = 'meteora-dlmm';
+    if (labelStr.includes('dlmm') && labelStr.includes('pro')) dex = 'meteora-dlmm-pro';
+    else if (labelStr.includes('dlmm')) dex = 'meteora-dlmm';
     else if (labelStr.includes('dbc')) dex = 'meteora-dbc';
     else if (labelStr.includes('damm') || labelStr.includes('dynamic') || labelStr.includes('dyn')) {
       dex = 'meteora-damm-v2';
@@ -2026,7 +2027,8 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
 }
 
 // ─────────────────────────────── PHÁT HIỆN CA ────────────────────────────────
-const isDlmmDex = (dex: string) => dex === 'meteora' || /dlmm/i.test(dex);
+const isDlmmDex = (dex: string) =>
+  dex === 'meteora' || /^meteora-dlmm$/i.test(dex) || (/dlmm/i.test(dex) && !/pro/i.test(dex));
 const isClmmDex = (dex: string) => /raydium-clmm|clmm/i.test(dex);
 
 function passDiscoveryBounds(mc: number, liqUsd: number, ageMin: number | null, forScan: boolean): boolean {
@@ -2072,7 +2074,8 @@ async function fetchGtDiscoveryPools(forceRefresh = false): Promise<ParsedGtPool
     '/networks/solana/dexes/raydium-launchlab/pools?page=1',
     '/networks/solana/dexes/raydium/pools?page=1',
     '/networks/solana/dexes/meteora/pools?page=2',
-    '/networks/solana/dexes/meteora-dlmm-pro/pools?page=1',
+    '/networks/solana/dexes/raydium-clmm/pools?page=2',
+    '/networks/solana/dexes/pumpswap/pools?page=2',
     '/networks/solana/trending_pools?page=2',
   ];
 
@@ -2282,15 +2285,21 @@ async function discoverForScan() {
     const mint = memeMintOf(p);
     if (!mint || !p.address) return;
     const age = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
-    if (!passDiscoveryBounds(p.mc, p.liqUsd, age, true)) return;
-    if (p.vol.h1 < Math.max(MIN_DISCOVER_VOL_H1, runtimeCfg.minVolH1)) return;
+    const direct = isDlmmDex(p.dex);
+    const clmm = isClmmDex(p.dex);
+    if (direct || clmm) {
+      if (!p.mc || p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd) return;
+      if (p.liqUsd < 200) return;
+      if (age != null && (age < runtimeCfg.minAgeMin || age > runtimeCfg.maxAgeMin)) return;
+    } else {
+      if (!passDiscoveryBounds(p.mc, p.liqUsd, age, true)) return;
+      if (p.vol.h1 < Math.max(MIN_DISCOVER_VOL_H1, runtimeCfg.minVolH1)) return;
+    }
 
     const pumpGraduated = mint.endsWith('pump') && !/^pumpfun$/i.test(p.dex);
     const mergedTags = mergeTags(dsTags, { pumpGraduated });
     const symbol = (p.name.split(' / ')[0] || mint.slice(0, 6)).replace(/^\$/, '');
 
-    const direct = isDlmmDex(p.dex);
-    const clmm = isClmmDex(p.dex);
     const isNewPool = (direct || clmm) && !state.seenPools.has(p.address);
     if (direct || clmm) state.seenPools.add(p.address);
 
