@@ -1,8 +1,15 @@
 import { createRequire } from 'node:module';
 import { Connection, PublicKey } from '@solana/web3.js';
-import { address, createDefaultRpcTransport, createSolanaRpcFromTransport } from '@solana/kit';
+import {
+  address,
+  createDefaultRpcTransport,
+  createSolanaRpcFromTransport,
+  getAddressEncoder,
+  getProgramDerivedAddress,
+} from '@solana/kit';
 import type {
   BinBucket,
+  DexPaidTags,
   DiscoverCandidate,
   MarketMetrics,
   OverviewResponse,
@@ -127,12 +134,17 @@ export const runtimeCfg: RuntimeFilterConfig = {
   requireNoFreeze: bool('REQUIRE_NO_FREEZE', true),
   requireNoMint: bool('REQUIRE_NO_MINT', false),
   traceOwner: bool('TRACE_OWNER', true),
+  enableRaydiumClmm: bool('ENABLE_RAYDIUM_CLMM', true),
+  onlyDexPaid: bool('ONLY_DEX_PAID', false),
+  onlyPumpGraduated: bool('ONLY_PUMP_GRADUATED', false),
 };
 
 const WSOL = 'So11111111111111111111111111111111111111112';
 const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const USDT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
 const DLMM_PROGRAM = 'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo';
+const CLMM_PROGRAM = 'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK';
+const ADDRESS_ENCODER = getAddressEncoder();
 const QUOTES: Record<string, { sym: string; dec: number }> = {
   [WSOL]: { sym: 'SOL', dec: 9 },
   [USDC]: { sym: 'USDC', dec: 6 },
@@ -287,6 +299,13 @@ const utcMonth = () => new Date().toISOString().slice(0, 7);
 
 interface InternalWatchItem extends Omit<WatchItem, 'flags'> {
   flags: Set<string>;
+  dexType?: 'meteora-dlmm' | 'raydium-clmm';
+}
+
+interface DexTokenSnapshot {
+  tags: DexPaidTags;
+  pools: ParsedGtPool[];
+  at: number;
 }
 
 const state = {
@@ -302,6 +321,8 @@ const state = {
     { raw: bigint; decimals: number; mintAuthority: string | null; freezeAuthority: string | null; at: number }
   >(),
   poolCache: new Map<string, { pool: unknown; at: number }>(),
+  dexTagCache: { at: 0, tags: new Map<string, DexPaidTags>() },
+  dexTokenCache: new Map<string, DexTokenSnapshot>(),
   discoverCache: { at: 0, items: [] as DiscoverCandidate[] },
   lastScan: null as string | null,
   lastError: null as string | null,
@@ -427,6 +448,7 @@ function pruneState() {
   pruneMap(state.latest, 300, 12 * 3600000, (r) => Date.parse(r.at || '') || 0);
   pruneMap(state.mintCache, 500, ENV_CFG.mintCacheMin * 60000, (v) => v.at);
   pruneMap(state.poolCache, 80, ENV_CFG.poolCacheMin * 60000, (v) => v.at);
+  pruneMap(state.dexTokenCache, 300, 5 * 60000, (v) => v.at);
   while (state.seenPools.size > 3000) {
     const first = state.seenPools.values().next().value;
     if (first === undefined) break;
@@ -484,48 +506,39 @@ async function getPoolInstance(poolAddr: string): Promise<any> {
   return pool;
 }
 
-async function filterDlmmPools(addresses: string[]): Promise<string[]> {
-  if (!addresses.length || !conn) return [];
-  const infos = await withRetry(
-    () => conn.getMultipleAccountsInfo(addresses.map((a) => new PublicKey(a))),
-    'getMultipleAccountsInfo'
-  );
-  return addresses.filter((_, i) => infos[i]?.owner?.toBase58() === DLMM_PROGRAM);
+async function filterWallPools(addresses: string[]): Promise<{ dlmmPools: string[]; clmmPools: string[] }> {
+  const unique = [...new Set(addresses.filter(Boolean))];
+  if (!unique.length || !conn) return { dlmmPools: [], clmmPools: [] };
+  const dlmmPools: string[] = [];
+  const clmmPools: string[] = [];
+  for (let i = 0; i < unique.length; i += 20) {
+    const batch = unique.slice(i, i + 20);
+    const infos = await withRetry(
+      () => conn!.getMultipleAccountsInfo(batch.map((a) => new PublicKey(a))),
+      'getMultipleAccountsInfo'
+    );
+    batch.forEach((addr, idx) => {
+      const owner = infos[idx]?.owner?.toBase58();
+      if (owner === DLMM_PROGRAM) dlmmPools.push(addr);
+      else if (owner === CLMM_PROGRAM) clmmPools.push(addr);
+    });
+  }
+  return { dlmmPools, clmmPools };
 }
 
-// ────────────────────────── LÕI PHÂN TÍCH TƯỜNG DLMM ─────────────────────────
-export function computeWall(params: {
-  bins: Array<{ binId: number; xAmount: { toString(): string }; yAmount: { toString(): string } }>;
+// ────────────────────── LÕI TÍNH TƯỜNG CHUNG (DLMM & CLMM) ───────────────────
+function buildWallStatsFromRaw(params: {
+  wall: Array<{ id: number; ratio: number; meme: bigint }>;
+  bidBins: Array<{ id: number; ratio: number; quote: bigint }>;
+  bidQuoteRaw: bigint;
   activeId: number;
-  binStep: number;
-  memeIsX: boolean;
   supplyRaw: bigint;
   memeDec: number;
   quoteDec: number | null;
   activePriceQuote: number;
   frontCumPct: number;
 }) {
-  const { bins, activeId, binStep, memeIsX, supplyRaw, memeDec, quoteDec, activePriceQuote, frontCumPct } = params;
-  const stepF = 1 + binStep / 10000;
-  const wall: Array<{ id: number; ratio: number; meme: bigint }> = [];
-  const bidBins: Array<{ id: number; ratio: number; quote: bigint }> = [];
-  let bidQuoteRaw = 0n;
-
-  for (const b of bins) {
-    const id = b.binId;
-    const meme = BigInt((memeIsX ? b.xAmount : b.yAmount).toString());
-    const quote = BigInt((memeIsX ? b.yAmount : b.xAmount).toString());
-    const onWallSide = memeIsX ? id > activeId : id < activeId;
-    const onBidSide = memeIsX ? id < activeId : id > activeId;
-    const signedSteps = memeIsX ? id - activeId : activeId - id;
-    const ratio = Math.pow(stepF, signedSteps);
-    if (onWallSide && meme > 0n) {
-      wall.push({ id, ratio, meme });
-    } else if (onBidSide && quote > 0n) {
-      bidQuoteRaw += quote;
-      bidBins.push({ id, ratio, quote });
-    }
-  }
+  const { wall, bidBins, bidQuoteRaw, activeId, supplyRaw, memeDec, quoteDec, activePriceQuote, frontCumPct } = params;
   wall.sort((a, b) => a.ratio - b.ratio);
 
   const wallRaw = wall.reduce((s, b) => s + b.meme, 0n);
@@ -549,7 +562,6 @@ export function computeWall(params: {
   const bidQuote = quoteDec != null ? Number(bidQuoteRaw) / 10 ** quoteDec : null;
   const oneSided = bidQuote != null && wallValueQuote != null && wallValueQuote > 0 ? bidQuote / wallValueQuote : null;
 
-  // Build compact visual bin profile for the interactive DLMM chart
   const binProfile: BinBucket[] = [];
   const maxWallRatio = wall.length ? Math.min(wall[wall.length - 1].ratio, 3.5) : 2.5;
   const bucketSpanPct = Math.max(4, Math.ceil(((maxWallRatio - 1) * 100) / 24));
@@ -612,6 +624,53 @@ export function computeWall(params: {
     binProfile,
   };
 }
+
+export function computeWall(params: {
+  bins: Array<{ binId: number; xAmount: { toString(): string }; yAmount: { toString(): string } }>;
+  activeId: number;
+  binStep: number;
+  memeIsX: boolean;
+  supplyRaw: bigint;
+  memeDec: number;
+  quoteDec: number | null;
+  activePriceQuote: number;
+  frontCumPct: number;
+}) {
+  const { bins, activeId, binStep, memeIsX, supplyRaw, memeDec, quoteDec, activePriceQuote, frontCumPct } = params;
+  const stepF = 1 + binStep / 10000;
+  const wall: Array<{ id: number; ratio: number; meme: bigint }> = [];
+  const bidBins: Array<{ id: number; ratio: number; quote: bigint }> = [];
+  let bidQuoteRaw = 0n;
+
+  for (const b of bins) {
+    const id = b.binId;
+    const meme = BigInt((memeIsX ? b.xAmount : b.yAmount).toString());
+    const quote = BigInt((memeIsX ? b.yAmount : b.xAmount).toString());
+    const onWallSide = memeIsX ? id > activeId : id < activeId;
+    const onBidSide = memeIsX ? id < activeId : id > activeId;
+    const signedSteps = memeIsX ? id - activeId : activeId - id;
+    const ratio = Math.pow(stepF, signedSteps);
+    if (onWallSide && meme > 0n) {
+      wall.push({ id, ratio, meme });
+    } else if (onBidSide && quote > 0n) {
+      bidQuoteRaw += quote;
+      bidBins.push({ id, ratio, quote });
+    }
+  }
+
+  return buildWallStatsFromRaw({
+    wall,
+    bidBins,
+    bidQuoteRaw,
+    activeId,
+    supplyRaw,
+    memeDec,
+    quoteDec,
+    activePriceQuote,
+    frontCumPct,
+  });
+}
+
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function traceOwners(pool: any, idLo: number | null, idHi: number | null): Promise<WallOwner[] | null> {
@@ -719,6 +778,7 @@ async function analyzeWall(poolAddr: string, mint: string, { keepPool = false } 
 
   return {
     pool: poolAddr,
+    dexType: 'meteora-dlmm',
     memeIsX,
     quoteSymbol: quote?.sym || null,
     binStep,
@@ -735,6 +795,207 @@ async function analyzeWall(poolAddr: string, mint: string, { keepPool = false } 
     ...w,
     _pool: keepPool ? pool : undefined,
   };
+}
+
+// ─────────────────────── LÕI PHÂN TÍCH TƯỜNG RAYDIUM CLMM ────────────────────
+function floatToBigIntRaw(val: number): bigint {
+  if (!Number.isFinite(val) || val <= 0) return 0n;
+  const clamped = Math.min(val, 1e30);
+  if (clamped <= Number.MAX_SAFE_INTEGER) return BigInt(Math.round(clamped));
+  const str = clamped.toFixed(0);
+  return /^\d+$/.test(str) ? BigInt(str) : 0n;
+}
+
+async function analyzeRaydiumClmmWall(poolAddr: string, mint: string): Promise<WallAnalysis | null> {
+  if (!conn) throw new Error('Chưa cấu hình HELIUS_RPC_URL');
+  const poolPk = new PublicKey(poolAddr);
+  const poolInfo = await withRetry(() => conn!.getAccountInfo(poolPk), 'clmm.PoolState');
+  if (!poolInfo || poolInfo.owner.toBase58() !== CLMM_PROGRAM) return null;
+
+  const buf = Buffer.from(poolInfo.data);
+  if (buf.length < 274) return null;
+
+  const mint0 = new PublicKey(buf.subarray(73, 105)).toBase58();
+  const mint1 = new PublicKey(buf.subarray(105, 137)).toBase58();
+  const memeIs0 = mint0 === mint;
+  if (!memeIs0 && mint1 !== mint) return null;
+
+  const quoteMint = memeIs0 ? mint1 : mint0;
+  const quote = QUOTES[quoteMint] || null;
+  const dec0 = buf.readUInt8(233);
+  const dec1 = buf.readUInt8(234);
+  const tickSpacing = buf.readUInt16LE(235);
+  if (!tickSpacing) return null;
+
+  const activeLiquidity = (buf.readBigUInt64LE(245) << 64n) + buf.readBigUInt64LE(237);
+  const sqrtPriceX64 = (buf.readBigUInt64LE(261) << 64n) + buf.readBigUInt64LE(253);
+  const tickCurrent = buf.readInt32LE(269);
+
+  const q64 = Number(sqrtPriceX64) / 2 ** 64;
+  const rawPrice0In1 = q64 * q64;
+  const price0In1Human = rawPrice0In1 * 10 ** (dec0 - dec1);
+  const activePrice = memeIs0 ? price0In1Human : price0In1Human > 0 ? 1 / price0In1Human : NaN;
+
+  const mintMeta = await getMintMeta(mint);
+  const ticksPerArray = 60 * tickSpacing;
+  const centerStart = Math.floor(tickCurrent / ticksPerArray) * ticksPerArray;
+
+  const wallTicksNeed = Math.ceil(Math.log(1 + ENV_CFG.scanRangePct / 100) / Math.log(1.0001));
+  const bidTicksNeed = 7000;
+  const arraysWallSide = Math.min(20, Math.max(2, Math.ceil(wallTicksNeed / ticksPerArray) + 1));
+  const arraysBidSide = Math.min(8, Math.max(1, Math.ceil(bidTicksNeed / ticksPerArray) + 1));
+
+  const loArrays = memeIs0 ? arraysBidSide : arraysWallSide;
+  const hiArrays = memeIs0 ? arraysWallSide : arraysBidSide;
+
+  const poolBytes = ADDRESS_ENCODER.encode(address(poolAddr));
+  const clmmProg = address(CLMM_PROGRAM);
+  const startIndices: number[] = [];
+  for (let k = -loArrays; k <= hiArrays; k++) {
+    startIndices.push(centerStart + k * ticksPerArray);
+  }
+
+  const pdaKeys = await Promise.all(
+    startIndices.map(async (startIdx) => {
+      const i32be = Buffer.alloc(4);
+      i32be.writeInt32BE(startIdx, 0);
+      const [pda] = await getProgramDerivedAddress({
+        programAddress: clmmProg,
+        seeds: [Buffer.from('tick_array'), poolBytes, i32be],
+      });
+      return new PublicKey(pda);
+    })
+  );
+
+  const taInfos: Array<{ data: Uint8Array } | null> = [];
+  for (let i = 0; i < pdaKeys.length; i += 30) {
+    const batch = pdaKeys.slice(i, i + 30);
+    const res = await withRetry(() => conn!.getMultipleAccountsInfo(batch), 'clmm.TickArrays');
+    taInfos.push(...res);
+  }
+
+  const tickNetMap = new Map<number, bigint>();
+  for (const acc of taInfos) {
+    if (!acc) continue;
+    const tb = Buffer.from(acc.data);
+    if (tb.length < 44 + 60 * 168) continue;
+    for (let i = 0; i < 60; i++) {
+      const off = 44 + i * 168;
+      const tick = tb.readInt32LE(off);
+      const lnLo = tb.readBigUInt64LE(off + 4);
+      const lnHi = tb.readBigInt64LE(off + 12);
+      const liqNet = (lnHi << 64n) + lnLo;
+      if (liqNet !== 0n) tickNetMap.set(tick, liqNet);
+    }
+  }
+
+  const activeBase = Math.floor(tickCurrent / tickSpacing) * tickSpacing;
+  const minTick = centerStart - loArrays * ticksPerArray;
+  const maxTick = centerStart + (hiArrays + 1) * ticksPerArray;
+
+  const sqrtTick = (t: number) => Math.pow(1.0001, t / 2);
+  const wall: Array<{ id: number; ratio: number; meme: bigint }> = [];
+  const bidBins: Array<{ id: number; ratio: number; quote: bigint }> = [];
+  let bidQuoteRaw = 0n;
+
+  // Walk upward ticks [t, t + tickSpacing] strictly above activeBase
+  let LUp = activeLiquidity + (tickNetMap.get(activeBase + tickSpacing) ?? 0n);
+  if (LUp < 0n) LUp = 0n;
+  for (let t = activeBase + tickSpacing; t + tickSpacing <= maxTick; t += tickSpacing) {
+    if (LUp > 0n) {
+      const sA = sqrtTick(t);
+      const sB = sqrtTick(t + tickSpacing);
+      if (memeIs0) {
+        const memeRaw = floatToBigIntRaw(Number(LUp) * (1 / sA - 1 / sB));
+        const ratio = Math.pow(1.0001, t + tickSpacing / 2 - tickCurrent);
+        if (memeRaw > 0n) wall.push({ id: t, ratio, meme: memeRaw });
+      } else {
+        const quoteRaw = floatToBigIntRaw(Number(LUp) * (1 / sA - 1 / sB));
+        const ratio = Math.pow(1.0001, tickCurrent - (t + tickSpacing / 2));
+        if (quoteRaw > 0n) {
+          bidQuoteRaw += quoteRaw;
+          bidBins.push({ id: t, ratio, quote: quoteRaw });
+        }
+      }
+    }
+    LUp += tickNetMap.get(t + tickSpacing) ?? 0n;
+    if (LUp < 0n) LUp = 0n;
+  }
+
+  // Walk downward ticks [t - tickSpacing, t] strictly below activeBase
+  let LDown = activeLiquidity - (tickNetMap.get(activeBase) ?? 0n);
+  if (LDown < 0n) LDown = 0n;
+  for (let t = activeBase; t - tickSpacing >= minTick; t -= tickSpacing) {
+    if (LDown > 0n) {
+      const sA = sqrtTick(t - tickSpacing);
+      const sB = sqrtTick(t);
+      if (memeIs0) {
+        const quoteRaw = floatToBigIntRaw(Number(LDown) * (sB - sA));
+        const ratio = Math.pow(1.0001, t - tickSpacing / 2 - tickCurrent);
+        if (quoteRaw > 0n) {
+          bidQuoteRaw += quoteRaw;
+          bidBins.push({ id: t - tickSpacing, ratio, quote: quoteRaw });
+        }
+      } else {
+        const memeRaw = floatToBigIntRaw(Number(LDown) * (sB - sA));
+        const ratio = Math.pow(1.0001, tickCurrent - (t - tickSpacing / 2));
+        if (memeRaw > 0n) wall.push({ id: t - tickSpacing, ratio, meme: memeRaw });
+      }
+    }
+    LDown -= tickNetMap.get(t - tickSpacing) ?? 0n;
+    if (LDown < 0n) LDown = 0n;
+  }
+
+  const coveredTicks = memeIs0 ? Math.max(0, maxTick - activeBase) : Math.max(0, activeBase - minTick);
+  const coveredPct = (Math.pow(1.0001, coveredTicks) - 1) * 100;
+  const scanIncomplete = coveredPct < runtimeCfg.minGapPct;
+
+  const w = buildWallStatsFromRaw({
+    wall,
+    bidBins,
+    bidQuoteRaw,
+    activeId: tickCurrent,
+    supplyRaw: mintMeta.raw,
+    memeDec: mintMeta.decimals,
+    quoteDec: quote?.dec ?? null,
+    activePriceQuote: activePrice,
+    frontCumPct: ENV_CFG.frontCumPct,
+  });
+
+  return {
+    pool: poolAddr,
+    dexType: 'raydium-clmm',
+    memeIsX: memeIs0,
+    quoteSymbol: quote?.sym || null,
+    binStep: tickSpacing,
+    activeId: tickCurrent,
+    activePrice: sig(activePrice),
+    frontPrice: w.frontRatio ? sig(activePrice * w.frontRatio) : null,
+    oneSided: w.bidRatio == null ? null : w.bidRatio < runtimeCfg.oneSidedRatio,
+    scanIncomplete,
+    coveredPct: sig(coveredPct, 4),
+    authorities: {
+      mintRevoked: !mintMeta.mintAuthority,
+      freezeRevoked: !mintMeta.freezeAuthority,
+    },
+    ...w,
+  };
+}
+
+async function analyzeAnyWall(
+  poolAddr: string,
+  mint: string,
+  opts: { keepPool?: boolean; dexType?: 'meteora-dlmm' | 'raydium-clmm' } = {}
+): Promise<(WallAnalysis & { _pool?: unknown }) | null> {
+  if (opts.dexType === 'raydium-clmm') {
+    return analyzeRaydiumClmmWall(poolAddr, mint);
+  }
+  if (opts.dexType === 'meteora-dlmm') {
+    return analyzeWall(poolAddr, mint, { keepPool: opts.keepPool });
+  }
+  const { clmmPools } = await filterWallPools([poolAddr]);
+  if (clmmPools.length) return analyzeRaydiumClmmWall(poolAddr, mint);
+  return analyzeWall(poolAddr, mint, { keepPool: opts.keepPool });
 }
 
 export function decide(
@@ -825,6 +1086,11 @@ export function decide(
   if (market.ageMin != null && market.ageMin >= 15 && market.ageMin <= 360) add(5, 'tuổi 15p–6h');
   if (wall.authorities?.mintRevoked && wall.authorities?.freezeRevoked) add(3, 'đã revoke mint & freeze');
   else if (wall.authorities && !wall.authorities.mintRevoked) add(-10, 'còn quyền mintAuthority');
+  if (market.dexPaid) add(2, 'Dex Paid (Update Social)');
+  if ((market.boostAmount ?? 0) > 0) add(2, `Dex Boost (${market.boostAmount})`);
+  if (market.dexAd || market.dexBar) add(2, market.dexBar ? 'Dex Bar Paid' : 'Dex AD Paid');
+  if (market.pumpGraduated) reasons.push('Pump đã tốt nghiệp (Key MC)');
+  if (wall.dexType === 'raydium-clmm') reasons.push('Pool Raydium CLMM');
   if (wall.owners?.length === 1) reasons.push('1 ví chủ (tập trung)');
   score = Math.max(0, Math.min(100, Math.round(score)));
 
@@ -1084,17 +1350,234 @@ function signalMsg(r: WallSignalRecord) {
     .join('\n');
 }
 
+// ─────────────────────────────── DEXSCREENER FREE API ────────────────────────
+interface DsPairRaw {
+  chainId?: string;
+  dexId?: string;
+  labels?: string[];
+  pairAddress?: string;
+  baseToken?: { address?: string; symbol?: string };
+  quoteToken?: { address?: string; symbol?: string };
+  priceUsd?: string;
+  txns?: { h1?: { buys?: number; sells?: number } };
+  volume?: { m5?: number; h1?: number; h24?: number };
+  priceChange?: { m5?: number; h1?: number };
+  liquidity?: { usd?: number };
+  fdv?: number;
+  marketCap?: number;
+  pairCreatedAt?: number;
+  boosts?: { active?: number };
+}
+
+function dsPairToPool(p: DsPairRaw): ParsedGtPool {
+  const labels = Array.isArray(p.labels) ? p.labels : [];
+  const labelStr = labels.join('-').toLowerCase();
+  const baseDex = String(p.dexId || '').toLowerCase();
+  const dex =
+    baseDex === 'raydium' && labelStr.includes('clmm')
+      ? 'raydium-clmm'
+      : baseDex === 'meteora' && labelStr.includes('dlmm')
+        ? 'meteora-dlmm'
+        : baseDex || 'unknown';
+  const buys = n(p.txns?.h1?.buys);
+  const sells = n(p.txns?.h1?.sells);
+  return {
+    address: String(p.pairAddress || ''),
+    name: `${p.baseToken?.symbol || ''} / ${p.quoteToken?.symbol || ''}`,
+    dex,
+    baseMint: String(p.baseToken?.address || ''),
+    quoteMint: String(p.quoteToken?.address || ''),
+    createdAt: typeof p.pairCreatedAt === 'number' ? p.pairCreatedAt : null,
+    liqUsd: n(p.liquidity?.usd),
+    mc: n(p.marketCap) || n(p.fdv),
+    priceUsd: n(p.priceUsd),
+    vol: { m5: n(p.volume?.m5), h1: n(p.volume?.h1), h24: n(p.volume?.h24) },
+    chg: { m5: n(p.priceChange?.m5), h1: n(p.priceChange?.h1), h24: 0 },
+    tx: { m5: { buys: 0, sells: 0, buyers: 0, sellers: 0 }, h1: { buys, sells, buyers: 0, sellers: 0 } },
+  };
+}
+
+function mergeTags(a?: DexPaidTags, b?: DexPaidTags): DexPaidTags {
+  return {
+    dexPaid: Boolean(a?.dexPaid || b?.dexPaid),
+    dexAd: Boolean(a?.dexAd || b?.dexAd),
+    dexBar: Boolean(a?.dexBar || b?.dexBar),
+    dexCto: Boolean(a?.dexCto || b?.dexCto),
+    boostAmount: Math.max(a?.boostAmount || 0, b?.boostAmount || 0) || undefined,
+    pumpGraduated: Boolean(a?.pumpGraduated || b?.pumpGraduated),
+  };
+}
+
+async function fetchDexScreenerDiscovery(): Promise<{
+  tags: Map<string, DexPaidTags>;
+  pairsByMint: Map<string, DsPairRaw[]>;
+}> {
+  const tags = new Map<string, DexPaidTags>();
+  const priorityMints: string[] = [];
+  const pushTag = (mint: unknown, patch: DexPaidTags) => {
+    const m = String(mint || '').trim();
+    if (!m) return;
+    tags.set(m, mergeTags(tags.get(m), patch));
+    priorityMints.push(m);
+  };
+
+  const [boostsRes, profilesRes, adsRes, ctoRes] = await Promise.allSettled([
+    fetchJson('https://api.dexscreener.com/token-boosts/latest/v1', {}, 10000),
+    fetchJson('https://api.dexscreener.com/token-profiles/latest/v1', {}, 10000),
+    fetchJson('https://api.dexscreener.com/ads/latest/v1', {}, 10000),
+    fetchJson('https://api.dexscreener.com/community-takeovers/latest/v1', {}, 10000),
+  ]);
+
+  if (boostsRes.status === 'fulfilled' && Array.isArray(boostsRes.value)) {
+    for (const x of boostsRes.value as Array<Record<string, unknown>>) {
+      if (x.chainId !== 'solana') continue;
+      const amt = Math.max(1, n(x.totalAmount) || n(x.amount));
+      pushTag(x.tokenAddress, { boostAmount: amt });
+    }
+  }
+  if (profilesRes.status === 'fulfilled' && Array.isArray(profilesRes.value)) {
+    for (const x of profilesRes.value as Array<Record<string, unknown>>) {
+      if (x.chainId !== 'solana') continue;
+      pushTag(x.tokenAddress, { dexPaid: true, dexCto: Boolean(x.cto) });
+    }
+  }
+  if (adsRes.status === 'fulfilled' && Array.isArray(adsRes.value)) {
+    for (const x of adsRes.value as Array<Record<string, unknown>>) {
+      if (x.chainId !== 'solana') continue;
+      const adType = String(x.type || '').toLowerCase();
+      pushTag(x.tokenAddress, {
+        dexAd: true,
+        dexBar: adType.includes('bar'),
+      });
+    }
+  }
+  if (ctoRes.status === 'fulfilled' && Array.isArray(ctoRes.value)) {
+    for (const x of ctoRes.value as Array<Record<string, unknown>>) {
+      if (x.chainId !== 'solana') continue;
+      pushTag(x.tokenAddress, { dexCto: true, dexPaid: true });
+    }
+  }
+
+  state.dexTagCache = { at: Date.now(), tags };
+
+  const uniqueMints = [...new Set(priorityMints)].slice(0, 60);
+  const pairsByMint = new Map<string, DsPairRaw[]>();
+  for (let i = 0; i < uniqueMints.length; i += 30) {
+    const batch = uniqueMints.slice(i, i + 30);
+    try {
+      const res = await fetchJson(`https://api.dexscreener.com/tokens/v1/solana/${batch.join(',')}`, {}, 10000);
+      if (Array.isArray(res)) {
+        for (const pair of res as DsPairRaw[]) {
+          if (pair.chainId !== 'solana' || !pair.baseToken?.address) continue;
+          const m = pair.baseToken.address;
+          const arr = pairsByMint.get(m) || [];
+          arr.push(pair);
+          pairsByMint.set(m, arr);
+          if ((pair.boosts?.active ?? 0) > 0) {
+            tags.set(m, mergeTags(tags.get(m), { boostAmount: pair.boosts!.active }));
+          }
+        }
+      }
+    } catch (e: unknown) {
+      log('dexscreener batch lỗi:', (e as Error).message);
+    }
+  }
+
+  return { tags, pairsByMint };
+}
+
+async function fetchDexTokenSnapshot(mint: string): Promise<DexTokenSnapshot> {
+  const cached = state.dexTokenCache.get(mint);
+  if (cached && Date.now() - cached.at < 3 * 60000) return cached;
+
+  let tags: DexPaidTags = { ...(state.dexTagCache.tags.get(mint) || {}) };
+  const pools: ParsedGtPool[] = [];
+
+  const [pairsRes, ordersRes] = await Promise.allSettled([
+    fetchJson(`https://api.dexscreener.com/tokens/v1/solana/${mint}`, {}, 10000),
+    fetchJson(`https://api.dexscreener.com/orders/v1/solana/${mint}`, {}, 10000),
+  ]);
+
+  if (pairsRes.status === 'fulfilled' && Array.isArray(pairsRes.value)) {
+    for (const raw of pairsRes.value as DsPairRaw[]) {
+      if (raw.chainId !== 'solana' || !raw.pairAddress) continue;
+      if ((raw.boosts?.active ?? 0) > 0) {
+        tags = mergeTags(tags, { boostAmount: raw.boosts!.active });
+      }
+      pools.push(dsPairToPool(raw));
+    }
+  }
+
+  if (ordersRes.status === 'fulfilled' && ordersRes.value && typeof ordersRes.value === 'object') {
+    const body = ordersRes.value as {
+      orders?: Array<{ type?: string; status?: string }>;
+      boosts?: Array<{ amount?: number }>;
+    };
+    for (const ord of body.orders ?? []) {
+      if (ord.status && ord.status !== 'approved') continue;
+      const t = String(ord.type || '').toLowerCase();
+      if (t.includes('profile')) tags.dexPaid = true;
+      if (t.includes('ad')) tags.dexAd = true;
+      if (t.includes('bar')) tags.dexBar = true;
+      if (t.includes('takeover') || t.includes('cto')) {
+        tags.dexCto = true;
+        tags.dexPaid = true;
+      }
+    }
+    for (const b of body.boosts ?? []) {
+      if ((b.amount ?? 0) > 0) {
+        tags.boostAmount = Math.max(tags.boostAmount || 0, b.amount || 0);
+      }
+    }
+  }
+
+  const snap: DexTokenSnapshot = { tags, pools, at: Date.now() };
+  state.dexTokenCache.set(mint, snap);
+  return snap;
+}
+
 // ─────────────────────────────── ĐÁNH GIÁ 1 MINT ─────────────────────────────
 export async function evaluateMint(mint: string, { force = false } = {}): Promise<WallSignalRecord> {
-  const res = await gt(`/networks/solana/tokens/${mint}/pools?page=1`);
-  const pools = (res?.data ?? []).map(parseGtPool).filter((p) => p.address);
+  const [gtRes, dsSnap] = await Promise.all([
+    gt(`/networks/solana/tokens/${mint}/pools?page=1`).catch(() => ({ data: [] })),
+    fetchDexTokenSnapshot(mint).catch(() => ({ tags: {}, pools: [], at: Date.now() })),
+  ]);
+
+  const gtPools = (gtRes?.data ?? []).map(parseGtPool).filter((p) => p.address);
+  const byAddr = new Map<string, ParsedGtPool>();
+  for (const p of [...gtPools, ...dsSnap.pools]) {
+    if (!p.address) continue;
+    const prev = byAddr.get(p.address);
+    if (!prev) {
+      byAddr.set(p.address, p);
+    } else {
+      byAddr.set(p.address, {
+        ...prev,
+        dex: /clmm|dlmm/i.test(p.dex) ? p.dex : prev.dex,
+        liqUsd: Math.max(prev.liqUsd, p.liqUsd),
+        mc: Math.max(prev.mc, p.mc),
+        vol: {
+          m5: Math.max(prev.vol.m5, p.vol.m5),
+          h1: Math.max(prev.vol.h1, p.vol.h1),
+          h24: Math.max(prev.vol.h24, p.vol.h24),
+        },
+        createdAt: prev.createdAt || p.createdAt,
+      });
+    }
+  }
+
+  const pools = [...byAddr.values()];
   const mine = pools.filter((p) => p.baseMint === mint);
-  const main = [...mine].sort((a, b) => b.vol.h24 - a.vol.h24)[0];
+  const main = [...mine].sort((a, b) => b.vol.h24 - a.vol.h24 || b.liqUsd - a.liqUsd)[0];
   if (!main) return { mint, symbol: mint.slice(0, 6), score: 0, status: 'SKIP', reason: 'không có pool phù hợp' };
 
   const created = pools.map((p) => p.createdAt).filter((x): x is number => Boolean(x));
   const ageMin = created.length ? (Date.now() - Math.min(...created)) / 60000 : null;
   const h1 = main.tx.h1;
+  const pumpGraduated =
+    mint.endsWith('pump') && !/^pumpfun$/i.test(main.dex) && main.mc >= Math.min(runtimeCfg.minMcUsd, 40000);
+  const tags = mergeTags(dsSnap.tags, { pumpGraduated });
+
   const market: MarketMetrics = {
     liqUsd: main.liqUsd,
     mc: main.mc,
@@ -1106,6 +1589,7 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
     chg5m: main.chg.m5,
     chg1h: main.chg.h1,
     mainDex: main.dex,
+    ...tags,
   };
   const symbol = (main.name.split(' / ')[0] || mint.slice(0, 6)).replace(/^\$/, '');
 
@@ -1121,10 +1605,20 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
     }
   }
 
-  const cand = pools.filter((p) => /meteora/i.test(p.dex)).map((p) => p.address);
+  const cand = pools
+    .filter((p) => /meteora/i.test(p.dex) || (runtimeCfg.enableRaydiumClmm && /raydium/i.test(p.dex)))
+    .map((p) => p.address);
   cand.forEach((a) => state.seenPools.add(a));
   if (!cand.length) {
-    return { mint, symbol, score: 0, status: 'SKIP', reason: 'chưa có pool Meteora', fails: ['chưa có pool Meteora'], market };
+    return {
+      mint,
+      symbol,
+      score: 0,
+      status: 'SKIP',
+      reason: runtimeCfg.enableRaydiumClmm ? 'chưa có pool Meteora/Raydium' : 'chưa có pool Meteora',
+      fails: [runtimeCfg.enableRaydiumClmm ? 'chưa có pool Meteora/Raydium' : 'chưa có pool Meteora'],
+      market,
+    };
   }
 
   if (!conn) {
@@ -1133,15 +1627,20 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
       symbol,
       score: 0,
       status: 'SKIP',
-      reason: 'Chưa cấu hình HELIUS_RPC_URL để đọc bin Meteora DLMM',
+      reason: 'Chưa cấu hình HELIUS_RPC_URL để đọc bin DLMM/CLMM',
       fails: ['Thiếu HELIUS_RPC_URL trên server'],
       market,
     };
   }
 
-  const dlmmPools = (await filterDlmmPools(cand)).slice(0, 2);
-  if (!dlmmPools.length) {
-    return { mint, symbol, score: 0, status: 'SKIP', reason: 'chưa có pool Meteora DLMM', fails: ['chưa có pool Meteora DLMM'], market };
+  const { dlmmPools: allDlmm, clmmPools: allClmm } = await filterWallPools(cand);
+  const dlmmPools = allDlmm.slice(0, 2);
+  const clmmPools = runtimeCfg.enableRaydiumClmm ? allClmm.slice(0, 2) : [];
+  if (!dlmmPools.length && !clmmPools.length) {
+    const missMsg = runtimeCfg.enableRaydiumClmm
+      ? 'chưa có pool Meteora DLMM hoặc Raydium CLMM'
+      : 'chưa có pool Meteora DLMM';
+    return { mint, symbol, score: 0, status: 'SKIP', reason: missMsg, fails: [missMsg], market };
   }
 
   const rankPool = (w: WallAnalysis) =>
@@ -1157,13 +1656,29 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
       log(`analyzeWall ${addr.slice(0, 6)}… lỗi: ${lastAnalyzeErr}`);
     }
   }
+  for (const addr of clmmPools) {
+    try {
+      const w = await analyzeRaydiumClmmWall(addr, mint);
+      if (w && (!best || rankPool(w) > rankPool(best))) best = w;
+    } catch (e: unknown) {
+      lastAnalyzeErr = (e as Error).message;
+      log(`analyzeClmmWall ${addr.slice(0, 6)}… lỗi: ${lastAnalyzeErr}`);
+    }
+  }
   if (!best) {
     const errMsg = lastAnalyzeErr ? `không đọc được bin (${lastAnalyzeErr.slice(0, 90)})` : 'không đọc được bin';
     return { mint, symbol, score: 0, status: 'SKIP', reason: errMsg, fails: [errMsg], market };
   }
 
   let d = decide(market, best);
-  if ((d.status === 'SIGNAL' || force) && runtimeCfg.traceOwner && !isThrottled() && best._pool && best.wallPct > 0) {
+  if (
+    best.dexType === 'meteora-dlmm' &&
+    (d.status === 'SIGNAL' || force) &&
+    runtimeCfg.traceOwner &&
+    !isThrottled() &&
+    best._pool &&
+    best.wallPct > 0
+  ) {
     best.owners = await traceOwners(best._pool, best.wallIdLo, best.wallIdHi);
     d = decide(market, best);
   }
@@ -1187,20 +1702,104 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
 
 // ─────────────────────────────── PHÁT HIỆN CA ────────────────────────────────
 const isDlmmDex = (dex: string) => dex === 'meteora' || /dlmm/i.test(dex);
+const isClmmDex = (dex: string) => /raydium-clmm|clmm/i.test(dex);
+
+function passDiscoveryBounds(mc: number, liqUsd: number, ageMin: number | null, forScan: boolean): boolean {
+  if (!mc || mc < runtimeCfg.minMcUsd || mc > runtimeCfg.maxMcUsd) return false;
+  if (forScan) {
+    if (liqUsd < runtimeCfg.minLiqUsd) return false;
+    if (ageMin != null && (ageMin < runtimeCfg.minAgeMin || ageMin > runtimeCfg.maxAgeMin)) return false;
+  } else {
+    if (liqUsd < Math.min(5000, runtimeCfg.minLiqUsd)) return false;
+    if (ageMin != null && ageMin > Math.max(runtimeCfg.maxAgeMin, 10080)) return false;
+  }
+  return true;
+}
 
 export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCandidate[]> {
   if (!forceRefresh && Date.now() - state.discoverCache.at < 45000 && state.discoverCache.items.length > 0) {
     return state.discoverCache.items;
   }
   const feeds = isThrottled()
-    ? ['/networks/solana/dexes/meteora/pools?page=1', '/networks/solana/trending_pools?page=1']
+    ? [
+        '/networks/solana/dexes/meteora/pools?page=1',
+        '/networks/solana/dexes/raydium-clmm/pools?page=1',
+        '/networks/solana/trending_pools?page=1',
+      ]
     : [
         '/networks/solana/dexes/meteora/pools?page=1',
+        '/networks/solana/dexes/raydium-clmm/pools?page=1',
+        '/networks/solana/dexes/raydium/pools?page=1',
         '/networks/solana/new_pools?page=1',
         '/networks/solana/trending_pools?page=1',
       ];
 
+  const dsPromise = fetchDexScreenerDiscovery().catch(() => ({
+    tags: new Map<string, DexPaidTags>(),
+    pairsByMint: new Map<string, DsPairRaw[]>(),
+  }));
+
   const byMint = new Map<string, DiscoverCandidate>();
+  const upsertCandidate = (
+    p: ParsedGtPool,
+    src: 'geckoterminal' | 'dexscreener',
+    dsTags: DexPaidTags | undefined
+  ) => {
+    const mint = memeMintOf(p);
+    if (!mint || !p.address) return;
+    const ageMin = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
+    if (!passDiscoveryBounds(p.mc, p.liqUsd, ageMin, false)) return;
+
+    const directMeteora = isDlmmDex(p.dex);
+    const hasRaydiumClmm = isClmmDex(p.dex);
+    const isNewPool = (directMeteora || hasRaydiumClmm) && !state.seenPools.has(p.address);
+    const h1 = p.tx.h1;
+    const bs = h1.sells > 0 ? Math.min(5, h1.buys / h1.sells) : h1.buys > 0 ? 3 : 0;
+    const symbol = (p.name.split(' / ')[0] || mint.slice(0, 6)).replace(/^\$/, '');
+    const pumpGraduated = mint.endsWith('pump') && !/^pumpfun$/i.test(p.dex);
+    const mergedTags = mergeTags(dsTags, { pumpGraduated });
+
+    const prev = byMint.get(mint);
+    const betterWallDex =
+      (directMeteora && !prev?.directMeteora) ||
+      (hasRaydiumClmm && !prev?.hasRaydiumClmm && !prev?.directMeteora);
+    const nextSource: 'geckoterminal' | 'dexscreener' | 'both' =
+      prev?.source && prev.source !== src ? 'both' : prev?.source || src;
+
+    if (!prev || betterWallDex || p.vol.h1 > prev.vol1h) {
+      byMint.set(mint, {
+        mint,
+        symbol,
+        poolAddress: p.address,
+        dex: p.dex || 'unknown',
+        source: nextSource,
+        directMeteora: Boolean(prev?.directMeteora || directMeteora),
+        hasRaydiumClmm: Boolean(prev?.hasRaydiumClmm || hasRaydiumClmm),
+        isNewPool: Boolean(prev?.isNewPool || isNewPool),
+        liqUsd: Math.max(prev?.liqUsd || 0, p.liqUsd),
+        mc: Math.max(prev?.mc || 0, p.mc),
+        vol1h: Math.max(prev?.vol1h || 0, p.vol.h1),
+        chg5m: p.chg.m5,
+        ageMin,
+        bs,
+        ...mergeTags(prev, mergedTags),
+      });
+    } else {
+      byMint.set(mint, {
+        ...prev,
+        source: nextSource,
+        directMeteora: Boolean(prev.directMeteora || directMeteora),
+        hasRaydiumClmm: Boolean(prev.hasRaydiumClmm || hasRaydiumClmm),
+        isNewPool: Boolean(prev.isNewPool || isNewPool),
+        liqUsd: Math.max(prev.liqUsd, p.liqUsd),
+        mc: Math.max(prev.mc, p.mc),
+        vol1h: Math.max(prev.vol1h, p.vol.h1),
+        ...mergeTags(prev, mergedTags),
+      });
+    }
+  };
+
+  const gtPoolsParsed: ParsedGtPool[] = [];
   for (const f of feeds) {
     let data: unknown[] = [];
     try {
@@ -1210,55 +1809,56 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
       continue;
     }
     for (const raw of data) {
-      const p = parseGtPool(raw);
-      const mint = memeMintOf(p);
-      if (!mint || !p.address) continue;
-      const ageMin = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
-      if (!p.mc || p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd) continue;
-      if (p.liqUsd < Math.min(5000, runtimeCfg.minLiqUsd)) continue;
-      if (ageMin != null && ageMin > Math.max(runtimeCfg.maxAgeMin, 10080)) continue;
-
-      const directMeteora = isDlmmDex(p.dex);
-      const isNewPool = directMeteora && !state.seenPools.has(p.address);
-      const h1 = p.tx.h1;
-      const bs = h1.sells > 0 ? Math.min(5, h1.buys / h1.sells) : h1.buys > 0 ? 3 : 0;
-      const symbol = (p.name.split(' / ')[0] || mint.slice(0, 6)).replace(/^\$/, '');
-      const prev = byMint.get(mint);
-      if (!prev || (directMeteora && !prev.directMeteora) || p.vol.h1 > prev.vol1h) {
-        byMint.set(mint, {
-          mint,
-          symbol,
-          poolAddress: p.address,
-          dex: p.dex || 'unknown',
-          directMeteora: Boolean(prev?.directMeteora || directMeteora),
-          isNewPool: Boolean(prev?.isNewPool || isNewPool),
-          liqUsd: Math.max(prev?.liqUsd || 0, p.liqUsd),
-          mc: Math.max(prev?.mc || 0, p.mc),
-          vol1h: Math.max(prev?.vol1h || 0, p.vol.h1),
-          chg5m: p.chg.m5,
-          ageMin,
-          bs,
-        });
-      }
+      gtPoolsParsed.push(parseGtPool(raw));
     }
   }
 
-  const items = [...byMint.values()].sort(
-    (a, b) => Number(b.directMeteora) - Number(a.directMeteora) || b.vol1h - a.vol1h
-  );
+  const ds = await dsPromise;
+  for (const p of gtPoolsParsed) {
+    const mint = memeMintOf(p);
+    upsertCandidate(p, 'geckoterminal', mint ? ds.tags.get(mint) : undefined);
+  }
+  for (const [mint, pairs] of ds.pairsByMint) {
+    for (const raw of pairs) {
+      upsertCandidate(dsPairToPool(raw), 'dexscreener', ds.tags.get(mint));
+    }
+  }
+
+  const items = [...byMint.values()].sort((a, b) => {
+    const wallScore = (x: DiscoverCandidate) => (x.directMeteora ? 2 : x.hasRaydiumClmm ? 1 : 0);
+    const paidScore = (x: DiscoverCandidate) =>
+      Number(Boolean(x.dexPaid || x.dexAd || (x.boostAmount ?? 0) > 0));
+    return (
+      wallScore(b) - wallScore(a) ||
+      paidScore(b) - paidScore(a) ||
+      b.vol1h - a.vol1h
+    );
+  });
   state.discoverCache = { at: Date.now(), items };
   return items;
 }
 
 async function discoverForScan() {
   const feeds = isThrottled()
-    ? ['/networks/solana/dexes/meteora/pools?page=1', '/networks/solana/trending_pools?page=1']
+    ? [
+        '/networks/solana/dexes/meteora/pools?page=1',
+        '/networks/solana/dexes/raydium-clmm/pools?page=1',
+        '/networks/solana/trending_pools?page=1',
+      ]
     : [
         '/networks/solana/dexes/meteora/pools?page=1',
+        '/networks/solana/dexes/raydium-clmm/pools?page=1',
+        '/networks/solana/dexes/raydium/pools?page=1',
         '/networks/solana/new_pools?page=1',
         '/networks/solana/trending_pools?page=1',
       ];
-  const cands = new Map<string, { mint: string; direct: boolean; isNewPool: boolean; vol1h: number }>();
+
+  const dsPromise = fetchDexScreenerDiscovery().catch(() => ({
+    tags: new Map<string, DexPaidTags>(),
+    pairsByMint: new Map<string, DsPairRaw[]>(),
+  }));
+
+  const gtPoolsParsed: ParsedGtPool[] = [];
   for (const f of feeds) {
     let data: unknown[] = [];
     try {
@@ -1268,30 +1868,72 @@ async function discoverForScan() {
       continue;
     }
     for (const raw of data) {
-      const p = parseGtPool(raw);
-      const mint = memeMintOf(p);
-      if (!mint || !p.address) continue;
-      const age = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
-      if (p.liqUsd < runtimeCfg.minLiqUsd) continue;
-      if (!p.mc || p.mc < runtimeCfg.minMcUsd || p.mc > runtimeCfg.maxMcUsd) continue;
-      if (age != null && (age < runtimeCfg.minAgeMin || age > runtimeCfg.maxAgeMin)) continue;
-      if (p.vol.h1 < runtimeCfg.minVolH1) continue;
-
-      const direct = isDlmmDex(p.dex);
-      const isNewPool = direct && !state.seenPools.has(p.address);
-      if (direct) state.seenPools.add(p.address);
-
-      const prev = cands.get(mint) || { mint, direct: false, isNewPool: false, vol1h: 0 };
-      prev.direct = prev.direct || direct;
-      prev.isNewPool = prev.isNewPool || isNewPool;
-      prev.vol1h = Math.max(prev.vol1h, p.vol.h1);
-      cands.set(mint, prev);
+      gtPoolsParsed.push(parseGtPool(raw));
     }
   }
+
+  const ds = await dsPromise;
+  const cands = new Map<
+    string,
+    { mint: string; direct: boolean; clmm: boolean; isNewPool: boolean; vol1h: number; tags: DexPaidTags }
+  >();
+
+  const considerPool = (p: ParsedGtPool, dsTags?: DexPaidTags) => {
+    const mint = memeMintOf(p);
+    if (!mint || !p.address) return;
+    const age = p.createdAt ? (Date.now() - p.createdAt) / 60000 : null;
+    if (!passDiscoveryBounds(p.mc, p.liqUsd, age, true)) return;
+    if (p.vol.h1 < runtimeCfg.minVolH1) return;
+
+    const pumpGraduated = mint.endsWith('pump') && !/^pumpfun$/i.test(p.dex);
+    const mergedTags = mergeTags(dsTags, { pumpGraduated });
+
+    const direct = isDlmmDex(p.dex);
+    const clmm = isClmmDex(p.dex);
+    const isNewPool = (direct || clmm) && !state.seenPools.has(p.address);
+    if (direct || clmm) state.seenPools.add(p.address);
+
+    const prev = cands.get(mint) || {
+      mint,
+      direct: false,
+      clmm: false,
+      isNewPool: false,
+      vol1h: 0,
+      tags: {},
+    };
+    prev.direct = prev.direct || direct;
+    prev.clmm = prev.clmm || clmm;
+    prev.isNewPool = prev.isNewPool || isNewPool;
+    prev.vol1h = Math.max(prev.vol1h, p.vol.h1);
+    prev.tags = mergeTags(prev.tags, mergedTags);
+    cands.set(mint, prev);
+  };
+
+  for (const p of gtPoolsParsed) {
+    const mint = memeMintOf(p);
+    considerPool(p, mint ? ds.tags.get(mint) : undefined);
+  }
+  for (const [mint, pairs] of ds.pairsByMint) {
+    for (const raw of pairs) {
+      considerPool(dsPairToPool(raw), ds.tags.get(mint));
+    }
+  }
+
   const now = Date.now();
   return [...cands.values()]
-    .filter((c) => c.isNewPool || now - (state.seen.get(c.mint) || 0) > ENV_CFG.recheckMin * 60000)
-    .sort((a, b) => Number(b.direct) - Number(a.direct) || Number(b.isNewPool) - Number(a.isNewPool) || b.vol1h - a.vol1h);
+    .filter((c) => {
+      if (runtimeCfg.onlyDexPaid) {
+        const hasDex = Boolean(c.tags.dexPaid || c.tags.dexAd || c.tags.dexBar || (c.tags.boostAmount ?? 0) > 0);
+        if (!hasDex) return false;
+      }
+      if (runtimeCfg.onlyPumpGraduated && !c.tags.pumpGraduated) return false;
+      return c.isNewPool || now - (state.seen.get(c.mint) || 0) > ENV_CFG.recheckMin * 60000;
+    })
+    .sort((a, b) => {
+      const wallA = a.direct ? 2 : a.clmm ? 1 : 0;
+      const wallB = b.direct ? 2 : b.clmm ? 1 : 0;
+      return wallB - wallA || Number(b.isNewPool) - Number(a.isNewPool) || b.vol1h - a.vol1h;
+    });
 }
 
 async function publish(r: WallSignalRecord) {
@@ -1318,6 +1960,7 @@ async function publish(r: WallSignalRecord) {
     mint: r.mint,
     symbol: r.symbol,
     pool: r.wall.pool,
+    dexType: r.wall.dexType,
     since: Date.now(),
     entryPrice: r.wall.activePrice ?? 0,
     slPrice: r.plan.slPrice ?? 0,
@@ -1331,6 +1974,7 @@ async function publish(r: WallSignalRecord) {
       plan: r.plan,
       gapPct: r.wall.gapPct,
       wallPct: r.wall.wallPct,
+      dexType: r.wall.dexType,
     }),
     tg(signalMsg(r)),
   ]);
@@ -1373,6 +2017,13 @@ export async function scanCycle(): Promise<{ scanned: number; candidates: number
             liqUsd: r.market?.liqUsd,
             gapPct: r.wall?.gapPct ?? null,
             wallPct: r.wall?.wallPct ?? null,
+            dexType: r.wall?.dexType,
+            dexPaid: r.market?.dexPaid,
+            dexAd: r.market?.dexAd,
+            dexBar: r.market?.dexBar,
+            boostAmount: r.market?.boostAmount,
+            dexCto: r.market?.dexCto,
+            pumpGraduated: r.market?.pumpGraduated,
             at: new Date().toISOString(),
           },
           ...state.recentEvaluations.filter((x) => x.mint !== r.mint),
@@ -1415,7 +2066,7 @@ async function checkWatchedItem([mint, it]: [string, InternalWatchItem]) {
   }
   let cur: WallAnalysis | null = null;
   try {
-    cur = await analyzeWall(it.pool, mint);
+    cur = await analyzeAnyWall(it.pool, mint, { dexType: it.dexType });
   } catch (e: unknown) {
     log(`watch ${it.symbol} lỗi: ${(e as Error).message}`);
     return;
@@ -1511,6 +2162,9 @@ export function updateRuntimeConfig(patch: Record<string, unknown>): RuntimeFilt
   if (typeof patch.requireNoFreeze === 'boolean') runtimeCfg.requireNoFreeze = patch.requireNoFreeze;
   if (typeof patch.requireNoMint === 'boolean') runtimeCfg.requireNoMint = patch.requireNoMint;
   if (typeof patch.traceOwner === 'boolean') runtimeCfg.traceOwner = patch.traceOwner;
+  if (typeof patch.enableRaydiumClmm === 'boolean') runtimeCfg.enableRaydiumClmm = patch.enableRaydiumClmm;
+  if (typeof patch.onlyDexPaid === 'boolean') runtimeCfg.onlyDexPaid = patch.onlyDexPaid;
+  if (typeof patch.onlyPumpGraduated === 'boolean') runtimeCfg.onlyPumpGraduated = patch.onlyPumpGraduated;
   state.discoverCache.at = 0;
   return { ...runtimeCfg };
 }

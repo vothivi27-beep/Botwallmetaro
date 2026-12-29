@@ -17,6 +17,25 @@ interface SignalsTableProps {
 }
 
 type StatusFilter = 'ALL' | 'SIGNAL' | 'WATCH' | 'CLOSED' | 'RECENT';
+type FeedFilter = 'ALL' | 'WALL_DEX' | 'RAYDIUM' | 'DEX_PAID' | 'BOOST' | 'PUMP_KEY';
+
+function formatDexTags(item: {
+  dexPaid?: boolean;
+  dexAd?: boolean;
+  dexBar?: boolean;
+  boostAmount?: number;
+  dexCto?: boolean;
+  pumpGraduated?: boolean;
+}): Array<{ text: string; cls: string }> {
+  const out: Array<{ text: string; cls: string }> = [];
+  if (item.dexPaid) out.push({ text: 'Dex Paid', cls: 'text-emerald-400' });
+  if ((item.boostAmount ?? 0) > 0) out.push({ text: `Boost x${item.boostAmount}`, cls: 'text-amber-300' });
+  if (item.dexBar) out.push({ text: 'Dex Bar', cls: 'text-sky-300' });
+  else if (item.dexAd) out.push({ text: 'Dex AD', cls: 'text-sky-300' });
+  if (item.dexCto) out.push({ text: 'CTO', cls: 'text-violet-300' });
+  if (item.pumpGraduated) out.push({ text: 'Pump Grad', cls: 'text-slate-300' });
+  return out;
+}
 
 export function SignalsTable({
   signals,
@@ -31,6 +50,7 @@ export function SignalsTable({
   scanning,
 }: SignalsTableProps) {
   const [filter, setFilter] = useState<StatusFilter>('ALL');
+  const [feedFilter, setFeedFilter] = useState<FeedFilter>('ALL');
   const [query, setQuery] = useState('');
   const [showAllFeed, setShowAllFeed] = useState(false);
 
@@ -58,7 +78,18 @@ export function SignalsTable({
     });
   }, [recentEvaluations, query]);
 
-  const mobileFeedSlice = showAllFeed ? discoverItems : discoverItems.slice(0, 8);
+  const filteredFeed = useMemo(() => {
+    return discoverItems.filter((item) => {
+      if (feedFilter === 'WALL_DEX') return item.directMeteora || Boolean(item.hasRaydiumClmm);
+      if (feedFilter === 'RAYDIUM') return /raydium/i.test(item.dex) || Boolean(item.hasRaydiumClmm);
+      if (feedFilter === 'DEX_PAID') return Boolean(item.dexPaid || item.dexAd || item.dexBar || item.dexCto);
+      if (feedFilter === 'BOOST') return (item.boostAmount ?? 0) > 0;
+      if (feedFilter === 'PUMP_KEY') return Boolean(item.pumpGraduated);
+      return true;
+    });
+  }, [discoverItems, feedFilter]);
+
+  const mobileFeedSlice = showAllFeed ? filteredFeed : filteredFeed.slice(0, 8);
 
   return (
     <div className="space-y-5 md:space-y-8">
@@ -178,11 +209,29 @@ export function SignalsTable({
                         <span>
                           Tường {item.wallPct != null ? `${item.wallPct.toFixed(1)}%` : '—'}
                         </span>
+                        {item.dexType && (
+                          <>
+                            <span className="text-slate-600">·</span>
+                            <span className="text-emerald-400">
+                              {item.dexType === 'raydium-clmm' ? 'CLMM' : 'DLMM'}
+                            </span>
+                          </>
+                        )}
                         <span className="text-slate-600">·</span>
                         <span>
                           {item.mc != null ? fmtUsd(item.mc) : '—'} / {item.liqUsd != null ? fmtUsd(item.liqUsd) : '—'}
                         </span>
                       </div>
+
+                      {formatDexTags(item).length > 0 && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono">
+                          {formatDexTags(item).map((tag, idx) => (
+                            <span key={tag.text} className={tag.cls}>
+                              {idx > 0 ? `· ${tag.text}` : tag.text}
+                            </span>
+                          ))}
+                        </div>
+                      )}
 
                       <p className="text-xs text-slate-300 leading-relaxed">{detail}</p>
 
@@ -493,26 +542,57 @@ export function SignalsTable({
         )}
       </section>
 
-      {/* Live GeckoTerminal Feed Discovery */}
+      {/* Live Multi-Source Feed Discovery (GeckoTerminal + DexScreener + Raydium) */}
       <section className="border border-slate-800/80 bg-slate-900/60 rounded-lg overflow-hidden">
-        <div className="p-3.5 sm:p-5 border-b border-slate-800/80 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="text-sm sm:text-base font-semibold text-slate-100">
-              Nguồn Solana trực tiếp
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5 truncate sm:whitespace-normal">
-              Đã lọc theo ngưỡng MC & LP trong Cài đặt (ưu tiên Meteora DLMM).
-            </p>
+        <div className="p-3.5 sm:p-5 border-b border-slate-800/80 space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-semibold text-slate-100">
+                Nguồn Solana trực tiếp
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5 truncate sm:whitespace-normal">
+                GeckoTerminal (Meteora, Raydium, Trending) + DexScreener (Paid, Boost, Ad) theo khung MC & LP.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={discoverLoading}
+              onClick={onRefreshDiscover}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-700 hover:border-slate-500 text-slate-200 rounded-md transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${discoverLoading ? 'animate-spin' : ''}`} />
+              <span>{discoverLoading ? 'Đang tải...' : 'Làm mới'}</span>
+            </button>
           </div>
-          <button
-            type="button"
-            disabled={discoverLoading}
-            onClick={onRefreshDiscover}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-700 hover:border-slate-500 text-slate-200 rounded-md transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${discoverLoading ? 'animate-spin' : ''}`} />
-            <span>{discoverLoading ? 'Đang tải...' : 'Làm mới'}</span>
-          </button>
+
+          <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg overflow-x-auto no-scrollbar">
+            {(
+              [
+                ['ALL', `Tất cả (${discoverItems.length})`],
+                ['WALL_DEX', 'DLMM / CLMM'],
+                ['RAYDIUM', 'Raydium'],
+                ['DEX_PAID', 'Dex Paid / Ad'],
+                ['BOOST', 'Boost'],
+                ['PUMP_KEY', 'Pump Key MC'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => {
+                  setFeedFilter(key);
+                  setShowAllFeed(false);
+                }}
+                className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  feedFilter === key
+                    ? 'bg-slate-800 text-slate-50'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {discoverLoading && discoverItems.length === 0 ? (
@@ -521,86 +601,102 @@ export function SignalsTable({
               <div key={row} className="h-12 bg-slate-800/50 rounded animate-pulse" />
             ))}
           </div>
-        ) : discoverItems.length === 0 ? (
+        ) : filteredFeed.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-400">
-            Không lấy được danh sách pool từ GeckoTerminal lúc này. Bấm Làm mới để thử lại.
+            {discoverItems.length === 0
+              ? 'Không lấy được danh sách pool lúc này. Bấm Làm mới để thử lại.'
+              : 'Không có token nào trong bộ lọc này. Hãy chọn Tất cả hoặc nới khung MC trong Cài đặt.'}
           </div>
         ) : (
           <>
             {/* Mobile Compact Feed Cards (Zero horizontal scroll!) */}
             <div className="md:hidden divide-y divide-slate-800/70">
-              {mobileFeedSlice.map((item) => (
-                <div key={`${item.mint}-${item.poolAddress}`} className="p-3.5 space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold text-slate-100 truncate">
-                          ${item.symbol}
-                        </span>
-                        <span
-                          className={`text-[11px] font-mono ${
-                            item.directMeteora ? 'text-emerald-400' : 'text-slate-400'
+              {mobileFeedSlice.map((item) => {
+                const tags = formatDexTags(item);
+                const isWallDex = item.directMeteora || item.hasRaydiumClmm;
+                return (
+                  <div key={`${item.mint}-${item.poolAddress}`} className="p-3.5 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-semibold text-slate-100 truncate">
+                            ${item.symbol}
+                          </span>
+                          <span
+                            className={`text-[11px] font-mono ${
+                              isWallDex ? 'text-emerald-400' : 'text-slate-400'
+                            }`}
+                          >
+                            {item.dex}
+                          </span>
+                        </div>
+                        <div className="text-xs font-mono text-slate-400 mt-0.5">
+                          {shortAddr(item.mint)}
+                        </div>
+                      </div>
+
+                      <div className="text-right font-mono tabular-nums shrink-0">
+                        <div className="text-sm font-medium text-slate-100">{fmtUsd(item.mc)}</div>
+                        <div
+                          className={`text-[11px] ${
+                            item.chg5m >= 0 ? 'text-emerald-400' : 'text-rose-400'
                           }`}
                         >
-                          {item.dex}
-                        </span>
-                      </div>
-                      <div className="text-xs font-mono text-slate-400 mt-0.5">
-                        {shortAddr(item.mint)}
+                          5p {item.chg5m >= 0 ? `+${item.chg5m.toFixed(1)}%` : `${item.chg5m.toFixed(1)}%`}
+                        </div>
                       </div>
                     </div>
 
-                    <div className="text-right font-mono tabular-nums shrink-0">
-                      <div className="text-sm font-medium text-slate-100">{fmtUsd(item.mc)}</div>
-                      <div
-                        className={`text-[11px] ${
-                          item.chg5m >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                        }`}
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-mono text-slate-400 tabular-nums">
+                      <span>LP {fmtUsd(item.liqUsd)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Vol {fmtUsd(item.vol1h)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>B/S {item.bs.toFixed(2)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{fmtAgeMin(item.ageMin)}</span>
+                    </div>
+
+                    {tags.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono">
+                        {tags.map((tag, idx) => (
+                          <span key={tag.text} className={tag.cls}>
+                            {idx > 0 ? `· ${tag.text}` : tag.text}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between pt-0.5">
+                      <a
+                        href={debotUrl(item.mint)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="min-h-[36px] inline-flex items-center gap-1.5 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
                       >
-                        5p {item.chg5m >= 0 ? `+${item.chg5m.toFixed(1)}%` : `${item.chg5m.toFixed(1)}%`}
-                      </div>
+                        <span>Mở debot.ai</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => onInspectMint(item.mint)}
+                        className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-emerald-300 border border-emerald-500/40 rounded-md cursor-pointer"
+                      >
+                        Phân tích CA
+                      </button>
                     </div>
                   </div>
+                );
+              })}
 
-                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-mono text-slate-400 tabular-nums">
-                    <span>LP {fmtUsd(item.liqUsd)}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>Vol {fmtUsd(item.vol1h)}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>B/S {item.bs.toFixed(2)}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{fmtAgeMin(item.ageMin)}</span>
-                  </div>
-
-                  <div className="flex items-center justify-between pt-0.5">
-                    <a
-                      href={debotUrl(item.mint)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="min-h-[36px] inline-flex items-center gap-1.5 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
-                    >
-                      <span>Mở debot.ai</span>
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => onInspectMint(item.mint)}
-                      className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-emerald-300 border border-emerald-500/40 rounded-md cursor-pointer"
-                    >
-                      Phân tích CA
-                    </button>
-                  </div>
-                </div>
-              ))}
-
-              {discoverItems.length > 8 && (
+              {filteredFeed.length > 8 && (
                 <div className="p-3 text-center">
                   <button
                     type="button"
                     onClick={() => setShowAllFeed((v) => !v)}
                     className="min-h-[40px] px-4 py-2 text-xs font-medium text-slate-300 hover:text-slate-100 border border-slate-800 rounded-md cursor-pointer"
                   >
-                    {showAllFeed ? 'Thu gọn danh sách' : `Xem thêm (${discoverItems.length - 8} token)`}
+                    {showAllFeed ? 'Thu gọn danh sách' : `Xem thêm (${filteredFeed.length - 8} token)`}
                   </button>
                 </div>
               )}
@@ -611,7 +707,7 @@ export function SignalsTable({
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-800/80 text-xs text-slate-400">
-                    <th className="py-2.5 px-4 font-medium">Token</th>
+                    <th className="py-2.5 px-4 font-medium">Token & Nhãn DexScreener</th>
                     <th className="py-2.5 px-3 font-medium">DEX</th>
                     <th className="py-2.5 px-3 font-medium text-right">MC</th>
                     <th className="py-2.5 px-3 font-medium text-right">LP</th>
@@ -623,62 +719,75 @@ export function SignalsTable({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60 text-xs">
-                  {discoverItems.slice(0, 18).map((item) => (
-                    <tr key={`${item.mint}-${item.poolAddress}`} className="hover:bg-slate-800/30">
-                      <td className="py-2.5 px-4">
-                        <div>
-                          <span className="font-semibold text-slate-100">${item.symbol}</span>
-                          <span className="text-slate-600 mx-1.5">·</span>
-                          <span className="font-mono text-slate-400">{shortAddr(item.mint)}</span>
-                        </div>
-                        <a
-                          href={debotUrl(item.mint)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-0.5"
+                  {filteredFeed.slice(0, 24).map((item) => {
+                    const tags = formatDexTags(item);
+                    const isWallDex = item.directMeteora || item.hasRaydiumClmm;
+                    return (
+                      <tr key={`${item.mint}-${item.poolAddress}`} className="hover:bg-slate-800/30">
+                        <td className="py-2.5 px-4">
+                          <div>
+                            <span className="font-semibold text-slate-100">${item.symbol}</span>
+                            <span className="text-slate-600 mx-1.5">·</span>
+                            <span className="font-mono text-slate-400">{shortAddr(item.mint)}</span>
+                          </div>
+                          {tags.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-x-2 text-[11px] font-mono mt-0.5">
+                              {tags.map((tag, idx) => (
+                                <span key={tag.text} className={tag.cls}>
+                                  {idx > 0 ? `· ${tag.text}` : tag.text}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          <a
+                            href={debotUrl(item.mint)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-0.5"
+                          >
+                            <span>Mở debot.ai</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono whitespace-nowrap">
+                          <span className={isWallDex ? 'text-emerald-400' : 'text-slate-400'}>
+                            {item.dex}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
+                          {fmtUsd(item.mc)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
+                          {fmtUsd(item.liqUsd)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
+                          {fmtUsd(item.vol1h)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
+                          {item.bs.toFixed(2)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-3 text-right font-mono tabular-nums ${
+                            item.chg5m >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
                         >
-                          <span>Mở debot.ai</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-                      </td>
-                      <td className="py-2.5 px-3 font-mono whitespace-nowrap">
-                        <span className={item.directMeteora ? 'text-emerald-400' : 'text-slate-400'}>
-                          {item.dex}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
-                        {fmtUsd(item.mc)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
-                        {fmtUsd(item.liqUsd)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
-                        {fmtUsd(item.vol1h)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono text-slate-200 tabular-nums">
-                        {item.bs.toFixed(2)}
-                      </td>
-                      <td
-                        className={`py-2.5 px-3 text-right font-mono tabular-nums ${
-                          item.chg5m >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                        }`}
-                      >
-                        {item.chg5m >= 0 ? `+${item.chg5m.toFixed(1)}%` : `${item.chg5m.toFixed(1)}%`}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono text-slate-400 tabular-nums">
-                        {fmtAgeMin(item.ageMin)}
-                      </td>
-                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => onInspectMint(item.mint)}
-                          className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
-                        >
-                          Phân tích CA
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                          {item.chg5m >= 0 ? `+${item.chg5m.toFixed(1)}%` : `${item.chg5m.toFixed(1)}%`}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-400 tabular-nums">
+                          {fmtAgeMin(item.ageMin)}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => onInspectMint(item.mint)}
+                            className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                          >
+                            Phân tích CA
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

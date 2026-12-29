@@ -7,7 +7,16 @@ export type SignalStatus =
   | 'STOP_ZONE'
   | 'EXPIRED';
 
-export interface MarketMetrics {
+export interface DexPaidTags {
+  dexPaid?: boolean;
+  dexAd?: boolean;
+  dexBar?: boolean;
+  boostAmount?: number;
+  dexCto?: boolean;
+  pumpGraduated?: boolean;
+}
+
+export interface MarketMetrics extends DexPaidTags {
   liqUsd: number;
   mc: number;
   priceUsd: number;
@@ -36,6 +45,7 @@ export interface WallOwner {
 
 export interface WallAnalysis {
   pool: string;
+  dexType?: 'meteora-dlmm' | 'raydium-clmm';
   memeIsX: boolean;
   quoteSymbol: string | null;
   binStep: number;
@@ -147,14 +157,19 @@ export interface RuntimeFilterConfig {
   requireNoFreeze: boolean;
   requireNoMint: boolean;
   traceOwner: boolean;
+  enableRaydiumClmm: boolean;
+  onlyDexPaid: boolean;
+  onlyPumpGraduated: boolean;
 }
 
-export interface DiscoverCandidate {
+export interface DiscoverCandidate extends DexPaidTags {
   mint: string;
   symbol: string;
   poolAddress: string;
   dex: string;
+  source?: 'geckoterminal' | 'dexscreener' | 'both';
   directMeteora: boolean;
+  hasRaydiumClmm?: boolean;
   isNewPool: boolean;
   liqUsd: number;
   mc: number;
@@ -164,7 +179,7 @@ export interface DiscoverCandidate {
   bs: number;
 }
 
-export interface RecentEvaluation {
+export interface RecentEvaluation extends DexPaidTags {
   mint: string;
   symbol: string;
   status: SignalStatus;
@@ -175,6 +190,7 @@ export interface RecentEvaluation {
   liqUsd?: number;
   gapPct?: number | null;
   wallPct?: number | null;
+  dexType?: 'meteora-dlmm' | 'raydium-clmm';
   at: string;
 }
 

@@ -50,7 +50,9 @@ export function MintInspector({
     }
   }
 
-  const meteoraQuickPicks = discoverItems.filter((d) => d.directMeteora).slice(0, 6);
+  const meteoraQuickPicks = discoverItems
+    .filter((d) => d.directMeteora || d.hasRaydiumClmm)
+    .slice(0, 6);
   const meta = result ? statusMeta(result.status) : null;
 
   return (
@@ -61,7 +63,7 @@ export function MintInspector({
             Kiểm tra tường xả theo CA
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            Dán CA từ DeBot để đọc bin Meteora DLMM, kiểm tra trần cản phía trên và tính TP/SL.
+            Dán CA từ DeBot để đọc bin Meteora DLMM & Raydium CLMM, kiểm tra Dex Paid/Boost và tính TP/SL.
           </p>
         </div>
 
@@ -109,7 +111,9 @@ export function MintInspector({
 
         {meteoraQuickPicks.length > 0 && (
           <div className="mt-3.5 space-y-1.5">
-            <span className="text-xs text-slate-400 block">Pool Meteora vừa thấy (bấm để kiểm tra):</span>
+            <span className="text-xs text-slate-400 block">
+              Pool DLMM / Raydium CLMM vừa thấy (bấm để kiểm tra):
+            </span>
             <div className="flex items-center gap-2 overflow-x-auto no-scrollbar sm:flex-wrap pb-0.5">
               {meteoraQuickPicks.map((item) => (
                 <button
@@ -146,15 +150,39 @@ export function MintInspector({
         <section className="border border-slate-800/80 bg-slate-900/60 rounded-lg p-4 sm:p-6 space-y-4 sm:space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 border-b border-slate-800 pb-4">
             <div className="min-w-0">
-              <div className="flex items-center gap-2.5 text-xs font-mono">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
                 <span className={meta?.textClass}>{meta?.label}</span>
                 <span aria-hidden="true" className="text-slate-600">·</span>
                 <span className="text-slate-300 tabular-nums">Điểm {result.score}/100</span>
+                {result.wall?.dexType && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
+                    <span className="text-emerald-400">
+                      {result.wall.dexType === 'raydium-clmm' ? 'Raydium CLMM' : 'Meteora DLMM'}
+                    </span>
+                  </>
+                )}
               </div>
               <h3 className="text-xl font-semibold text-slate-50 mt-1">
                 ${result.symbol}
               </h3>
               <p className="text-xs font-mono text-slate-400 mt-0.5 break-all">{result.mint}</p>
+              {(result.market?.dexPaid ||
+                (result.market?.boostAmount ?? 0) > 0 ||
+                result.market?.dexAd ||
+                result.market?.dexBar ||
+                result.market?.pumpGraduated) && (
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-mono mt-1">
+                  {result.market?.dexPaid && <span className="text-emerald-400">Dex Paid</span>}
+                  {(result.market?.boostAmount ?? 0) > 0 && (
+                    <span className="text-amber-300">Boost x{result.market?.boostAmount}</span>
+                  )}
+                  {(result.market?.dexAd || result.market?.dexBar) && (
+                    <span className="text-sky-300">{result.market?.dexBar ? 'Dex Bar' : 'Dex AD'}</span>
+                  )}
+                  {result.market?.pumpGraduated && <span className="text-slate-300">Pump Grad</span>}
+                </div>
+              )}
               <a
                 href={debotUrl(result.mint)}
                 target="_blank"

@@ -184,6 +184,9 @@ export function InfraSetupPanel({ overview, onSaveConfig }: InfraSetupPanelProps
     requireNoFreeze: overview.config.requireNoFreeze,
     requireNoMint: overview.config.requireNoMint,
     traceOwner: overview.config.traceOwner,
+    enableRaydiumClmm: overview.config.enableRaydiumClmm,
+    onlyDexPaid: overview.config.onlyDexPaid,
+    onlyPumpGraduated: overview.config.onlyPumpGraduated,
   });
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -198,6 +201,9 @@ export function InfraSetupPanel({ overview, onSaveConfig }: InfraSetupPanelProps
       requireNoFreeze: overview.config.requireNoFreeze,
       requireNoMint: overview.config.requireNoMint,
       traceOwner: overview.config.traceOwner,
+      enableRaydiumClmm: overview.config.enableRaydiumClmm,
+      onlyDexPaid: overview.config.onlyDexPaid,
+      onlyPumpGraduated: overview.config.onlyPumpGraduated,
     });
   }, [overview.config, dirty]);
 
@@ -426,6 +432,45 @@ export function InfraSetupPanel({ overview, onSaveConfig }: InfraSetupPanelProps
                 className="w-4 h-4 accent-emerald-500"
               />
               <span>Truy vết ví chủ khi đạt SIGNAL</span>
+            </label>
+            <label className="min-h-[36px] inline-flex items-center gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={flags.enableRaydiumClmm}
+                onChange={(e) => {
+                  setDirty(true);
+                  setSavedMsg(null);
+                  setFlags((p) => ({ ...p, enableRaydiumClmm: e.target.checked }));
+                }}
+                className="w-4 h-4 accent-emerald-500"
+              />
+              <span>Soi tường thêm Raydium CLMM</span>
+            </label>
+            <label className="min-h-[36px] inline-flex items-center gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={flags.onlyDexPaid}
+                onChange={(e) => {
+                  setDirty(true);
+                  setSavedMsg(null);
+                  setFlags((p) => ({ ...p, onlyDexPaid: e.target.checked }));
+                }}
+                className="w-4 h-4 accent-emerald-500"
+              />
+              <span>Chỉ quét CA có Dex Paid / Boost / Ad</span>
+            </label>
+            <label className="min-h-[36px] inline-flex items-center gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={flags.onlyPumpGraduated}
+                onChange={(e) => {
+                  setDirty(true);
+                  setSavedMsg(null);
+                  setFlags((p) => ({ ...p, onlyPumpGraduated: e.target.checked }));
+                }}
+                className="w-4 h-4 accent-emerald-500"
+              />
+              <span>Chỉ quét Pump đã tốt nghiệp (Key MC)</span>
             </label>
           </div>
 

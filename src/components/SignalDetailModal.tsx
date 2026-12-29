@@ -57,6 +57,14 @@ export function SignalDetailModal({
               <span className={meta.textClass}>{meta.label}</span>
               <span aria-hidden="true" className="text-slate-600">·</span>
               <span className="text-slate-400 tabular-nums">Điểm {signal.score}/100</span>
+              {w?.dexType && (
+                <>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span className="text-emerald-400">
+                    {w.dexType === 'raydium-clmm' ? 'Raydium CLMM' : 'Meteora DLMM'}
+                  </span>
+                </>
+              )}
               <span aria-hidden="true" className="text-slate-600">·</span>
               <span className="text-slate-400">{fmtRelativeTime(signal.updatedAt || signal.at)}</span>
             </div>
@@ -146,7 +154,9 @@ export function SignalDetailModal({
         {/* Market & Wall Metrics */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
           <div>
-            <h3 className="text-sm font-semibold text-slate-200 mb-2.5">Thông số Tường Meteora</h3>
+            <h3 className="text-sm font-semibold text-slate-200 mb-2.5">
+              Thông số Tường ({w?.dexType === 'raydium-clmm' ? 'Raydium CLMM' : 'Meteora DLMM'})
+            </h3>
             <dl className="space-y-2 text-xs border-t border-slate-800 pt-2.5">
               <div className="flex justify-between">
                 <dt className="text-slate-400">Khoảng trống tới mép</dt>
