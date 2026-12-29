@@ -322,8 +322,14 @@ interface CaptureStatInternal {
   vol1h: number;
   dex: string;
   ageMin: number | null;
+  boostAmount: number;
+  dexPaid: boolean;
+  dexAd: boolean;
+  lastCountedMc: number;
+  lastCountedVol1h: number;
   hits: number[];
   lastAt: number;
+  lastSeenAt: number;
 }
 
 const state = {
@@ -474,13 +480,21 @@ function recordCaptureHit(
     vol1h: number;
     dex: string;
     ageMin: number | null;
+    boostAmount?: number;
+    dexPaid?: boolean;
+    dexAd?: boolean;
   },
-  hitAt = Date.now(),
-  minIntervalMs = 90000
+  opts: { hitAt?: number; reason?: 'discovery' | 'wall_eval' | 'hydrate' } = {}
 ) {
-  if (!c.mint || c.vol1h < MIN_DISCOVER_VOL_H1) return;
+  const hitAt = opts.hitAt ?? Date.now();
+  const reason = opts.reason ?? 'discovery';
+  if (!c.mint || (reason !== 'wall_eval' && c.vol1h < MIN_DISCOVER_VOL_H1)) return;
   const cutoff24h = Date.now() - CAPTURE_STATS_TTL_MS;
   if (hitAt < cutoff24h) return;
+
+  const boost = c.boostAmount ?? 0;
+  const paid = Boolean(c.dexPaid);
+  const ad = Boolean(c.dexAd);
 
   const existing = state.captureStats.get(c.mint);
   if (!existing) {
@@ -492,8 +506,14 @@ function recordCaptureHit(
       vol1h: c.vol1h,
       dex: c.dex,
       ageMin: c.ageMin,
+      boostAmount: boost,
+      dexPaid: paid,
+      dexAd: ad,
+      lastCountedMc: c.mc,
+      lastCountedVol1h: c.vol1h,
       hits: [hitAt],
       lastAt: hitAt,
+      lastSeenAt: hitAt,
     });
     return;
   }
@@ -505,10 +525,41 @@ function recordCaptureHit(
   if (c.dex) existing.dex = c.dex;
   if (c.ageMin != null) existing.ageMin = c.ageMin;
   existing.hits = existing.hits.filter((ts) => ts >= cutoff24h);
+
   const prevHit = existing.hits[existing.hits.length - 1] ?? 0;
-  if (!prevHit || hitAt - prevHit >= minIntervalMs) {
+  const sinceLastHit = hitAt - prevHit;
+  const sinceLastSeen = hitAt - existing.lastSeenAt;
+  existing.lastSeenAt = Math.max(existing.lastSeenAt, hitAt);
+
+  const reappeared = sinceLastSeen >= 15 * 60000;
+  const newBoostOrPaid =
+    boost > existing.boostAmount || (paid && !existing.dexPaid) || (ad && !existing.dexAd);
+  const volSurged =
+    existing.lastCountedVol1h > 0 &&
+    c.vol1h >= existing.lastCountedVol1h * 1.2 &&
+    c.vol1h - existing.lastCountedVol1h >= 2000;
+  const mcMoved =
+    existing.lastCountedMc > 0 &&
+    c.mc > 0 &&
+    Math.abs(c.mc - existing.lastCountedMc) / existing.lastCountedMc >= 0.12;
+
+  existing.boostAmount = Math.max(existing.boostAmount, boost);
+  existing.dexPaid = existing.dexPaid || paid;
+  existing.dexAd = existing.dexAd || ad;
+
+  const shouldCount =
+    !prevHit ||
+    reappeared ||
+    (reason === 'wall_eval' && sinceLastHit >= 15 * 60000) ||
+    (newBoostOrPaid && sinceLastHit >= 5 * 60000) ||
+    (volSurged && sinceLastHit >= 5 * 60000) ||
+    (mcMoved && sinceLastHit >= 10 * 60000);
+
+  if (shouldCount) {
     existing.hits.push(hitAt);
     existing.lastAt = Math.max(existing.lastAt, hitAt);
+    if (c.mc > 0) existing.lastCountedMc = c.mc;
+    if (c.vol1h > 0) existing.lastCountedVol1h = c.vol1h;
   }
 }
 
@@ -1470,9 +1521,11 @@ export async function hydrateFromSupabase() {
               vol1h: mapped.market.vol1h,
               dex: mapped.market.mainDex,
               ageMin: mapped.market.ageMin,
+              boostAmount: mapped.market.boostAmount,
+              dexPaid: mapped.market.dexPaid,
+              dexAd: mapped.market.dexAd || mapped.market.dexBar,
             },
-            ts,
-            0
+            { hitAt: ts, reason: 'hydrate' }
           );
         }
       }
@@ -2079,13 +2132,27 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
   }
 
   const now = Date.now();
-  // Filter out dead tokens (Vol 1h < $300) and record capture hits for fresh live batch
+  // Filter out dead tokens (Vol 1h < $300) and record capture hits for meaningful changes/first-sees
   const freshActive: DiscoverCandidate[] = [];
   for (const item of byMint.values()) {
     if (item.vol1h < MIN_DISCOVER_VOL_H1) continue;
     freshActive.push(item);
     state.discoverRolling.set(item.mint, { item, seenAt: now });
-    recordCaptureHit(item, now);
+    recordCaptureHit(
+      {
+        mint: item.mint,
+        symbol: item.symbol,
+        mc: item.mc,
+        liqUsd: item.liqUsd,
+        vol1h: item.vol1h,
+        dex: item.dex,
+        ageMin: item.ageMin,
+        boostAmount: item.boostAmount,
+        dexPaid: item.dexPaid,
+        dexAd: item.dexAd || item.dexBar,
+      },
+      { hitAt: now, reason: 'discovery' }
+    );
   }
 
   // Merge recently discovered quality CAs (last 4h) that still match MC/LP/Vol bounds so narrow MC windows keep 20-40+ CAs
@@ -2196,7 +2263,21 @@ async function discoverForScan() {
 
   const now = Date.now();
   for (const c of cands.values()) {
-    recordCaptureHit(c, now);
+    recordCaptureHit(
+      {
+        mint: c.mint,
+        symbol: c.symbol,
+        mc: c.mc,
+        liqUsd: c.liqUsd,
+        vol1h: c.vol1h,
+        dex: c.dex,
+        ageMin: c.ageMin,
+        boostAmount: c.tags.boostAmount,
+        dexPaid: c.tags.dexPaid,
+        dexAd: c.tags.dexAd || c.tags.dexBar,
+      },
+      { hitAt: now, reason: 'discovery' }
+    );
   }
 
   return [...cands.values()]
@@ -2217,6 +2298,23 @@ async function discoverForScan() {
 
 async function publish(r: WallSignalRecord) {
   const hasGap = r.wall?.gapPct != null && r.wall.gapPct > 0;
+  if (hasGap && r.market) {
+    recordCaptureHit(
+      {
+        mint: r.mint,
+        symbol: r.symbol,
+        mc: r.market.mc,
+        liqUsd: r.market.liqUsd,
+        vol1h: r.market.vol1h,
+        dex: r.wall?.dexType || r.market.mainDex,
+        ageMin: r.market.ageMin,
+        boostAmount: r.market.boostAmount,
+        dexPaid: r.market.dexPaid,
+        dexAd: r.market.dexAd || r.market.dexBar,
+      },
+      { reason: 'wall_eval' }
+    );
+  }
   if (hasGap) {
     const stored: WallSignalRecord = {
       ...r,
