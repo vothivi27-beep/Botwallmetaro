@@ -714,12 +714,17 @@ export function decide(
 // ─────────────────────────────── SUPABASE & TELEGRAM ─────────────────────────
 async function sb(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
   if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey) return null;
+  const authHeaders: Record<string, string> = {
+    apikey: ENV_CFG.sbKey,
+    'content-type': 'application/json',
+  };
+  if (!ENV_CFG.sbKey.startsWith('sb_secret_')) {
+    authHeaders.authorization = `Bearer ${ENV_CFG.sbKey}`;
+  }
   const res = await fetch(`${ENV_CFG.sbUrl}/rest/v1/${path}`, {
     method,
     headers: {
-      apikey: ENV_CFG.sbKey,
-      authorization: `Bearer ${ENV_CFG.sbKey}`,
-      'content-type': 'application/json',
+      ...authHeaders,
       ...headers,
     },
     body: body ? JSON.stringify(body) : undefined,
