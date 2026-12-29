@@ -29,12 +29,57 @@ const bool = (k: string, d: boolean): boolean =>
     ? d
     : ['1', 'true', 'yes', 'on'].includes(String(E[k]).toLowerCase());
 
+const cleanEnv = (v: string | undefined): string => {
+  let s = (v || '').trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+};
+
+const normalizeHeliusRpc = (raw: string | undefined): { url: string; warning: string | null } => {
+  const s = cleanEnv(raw);
+  if (!s) return { url: '', warning: null };
+  let candidate = s;
+  if (/^[a-zA-Z0-9_-]{20,}$/.test(s) && !s.includes('.') && !s.includes('/')) {
+    candidate = `https://mainnet.helius-rpc.com/?api-key=${s}`;
+  } else if (!/^https?:\/\//i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { url: '', warning: 'HELIUS_RPC_URL phải bắt đầu bằng https://' };
+    }
+    return { url: parsed.toString(), warning: null };
+  } catch {
+    return { url: '', warning: 'HELIUS_RPC_URL không đúng định dạng URL (cần dạng https://mainnet.helius-rpc.com/?api-key=...)' };
+  }
+};
+
+const normalizeHttpUrl = (raw: string | undefined, name: string): { url: string; warning: string | null } => {
+  const s = cleanEnv(raw).replace(/\/+$/, '');
+  if (!s) return { url: '', warning: null };
+  const candidate = /^https?:\/\//i.test(s) ? s : `https://${s}`;
+  try {
+    const parsed = new URL(candidate);
+    return { url: parsed.toString().replace(/\/+$/, ''), warning: null };
+  } catch {
+    return { url: '', warning: `${name} không đúng định dạng URL` };
+  }
+};
+
+const heliusInit = normalizeHeliusRpc(E.HELIUS_RPC_URL);
+const supabaseInit = normalizeHttpUrl(E.SUPABASE_URL, 'SUPABASE_URL');
+const gtBaseInit = normalizeHttpUrl(E.GT_BASE_URL || 'https://api.geckoterminal.com/api/v2', 'GT_BASE_URL');
+
 export const ENV_CFG = {
-  rpc: (E.HELIUS_RPC_URL || '').trim(),
+  rpc: heliusInit.url,
+  rpcWarning: heliusInit.warning,
   port: num('PORT', 3000),
   rpcMinGapMs: num('RPC_MIN_GAP_MS', 140),
-  gtBase: (E.GT_BASE_URL || 'https://api.geckoterminal.com/api/v2').replace(/\/$/, ''),
-  gtKey: (E.GT_API_KEY || '').trim(),
+  gtBase: gtBaseInit.url || 'https://api.geckoterminal.com/api/v2',
+  gtKey: cleanEnv(E.GT_API_KEY),
   gtGapMs: num('GT_MIN_GAP_MS', 2300),
   watchConcurrency: num('WATCH_CONCURRENCY', 3),
   recheckMin: num('RECHECK_MIN', 25),
@@ -48,11 +93,12 @@ export const ENV_CFG = {
   watchTtlMin: num('WATCH_TTL_MIN', 180),
   watchMax: num('WATCH_MAX', 15),
   alertCooldownMin: num('ALERT_COOLDOWN_MIN', 60),
-  sbUrl: (E.SUPABASE_URL || '').trim().replace(/\/$/, ''),
-  sbKey: (E.SUPABASE_SERVICE_KEY || '').trim(),
-  tgToken: (E.TELEGRAM_BOT_TOKEN || '').trim(),
-  tgChat: (E.TELEGRAM_CHAT_ID || '').trim(),
-  checkKey: (E.CHECK_KEY || '').trim(),
+  sbUrl: supabaseInit.url,
+  sbWarning: supabaseInit.warning,
+  sbKey: cleanEnv(E.SUPABASE_SERVICE_KEY),
+  tgToken: cleanEnv(E.TELEGRAM_BOT_TOKEN),
+  tgChat: cleanEnv(E.TELEGRAM_CHAT_ID),
+  checkKey: cleanEnv(E.CHECK_KEY),
 };
 
 export const runtimeCfg: RuntimeFilterConfig = {
@@ -329,9 +375,20 @@ async function meteredHeliusFetch(input: RequestInfo | URL, init: RequestInit = 
   return fetch(input, { ...init, signal: init.signal || AbortSignal.timeout(15000) });
 }
 
-const conn = ENV_CFG.rpc
-  ? new Connection(ENV_CFG.rpc, { commitment: 'confirmed', fetch: meteredHeliusFetch })
-  : null;
+let conn: Connection | null = null;
+let connInitWarning: string | null = ENV_CFG.rpcWarning || ENV_CFG.sbWarning || null;
+if (ENV_CFG.rpc) {
+  try {
+    conn = new Connection(ENV_CFG.rpc, { commitment: 'confirmed', fetch: meteredHeliusFetch });
+  } catch (e: unknown) {
+    connInitWarning = `Lỗi khởi tạo Helius RPC: ${(e as Error).message}`;
+    conn = null;
+  }
+}
+if (connInitWarning) {
+  state.lastError = connInitWarning;
+  console.error(new Date().toISOString(), connInitWarning);
+}
 
 function pruneMap<K, V>(map: Map<K, V>, maxSize: number, ttlMs: number, tsOf: (v: V) => number) {
   const now = Date.now();
@@ -1373,11 +1430,12 @@ export function getHealthPayload() {
       exhausted: isBudgetExhausted(),
     },
     integrations: {
-      heliusRpc: Boolean(ENV_CFG.rpc),
+      heliusRpc: Boolean(conn),
       supabase: Boolean(ENV_CFG.sbUrl && ENV_CFG.sbKey),
       telegram: Boolean(ENV_CFG.tgToken && ENV_CFG.tgChat),
       authProtected: Boolean(ENV_CFG.checkKey),
     },
+    ...(connInitWarning ? { configWarning: connInitWarning } : {}),
   };
 }
 
@@ -1399,7 +1457,7 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
     lastScan: state.lastScan,
     lastError: canReadData ? state.lastError : null,
     integrations: {
-      heliusRpc: Boolean(ENV_CFG.rpc),
+      heliusRpc: Boolean(conn),
       supabase: Boolean(ENV_CFG.sbUrl && ENV_CFG.sbKey),
       telegram: Boolean(ENV_CFG.tgToken && ENV_CFG.tgChat),
       authProtected: Boolean(ENV_CFG.checkKey),
@@ -1445,26 +1503,31 @@ async function loop(fn: () => Promise<unknown>, getEverySec: () => number, name:
 }
 
 export async function startBackgroundBotwall() {
-  log(
-    `Meteora Wall Radar khởi động · Helius ${ENV_CFG.rpc ? 'bật' : 'chưa cấu hình'} · Supabase ${ENV_CFG.sbUrl && ENV_CFG.sbKey ? 'bật' : 'chưa cấu hình'} · Telegram ${ENV_CFG.tgToken ? 'bật' : 'tắt'}`
-  );
-  await hydrateFromSupabase();
-  if (!conn) {
-    log('HELIUS_RPC_URL chưa đặt → chạy ở chế độ Dashboard + Discovery GeckoTerminal (chờ cấu hình Helius để quét DLMM on-chain).');
-    return;
+  try {
+    log(
+      `Meteora Wall Radar khởi động · Helius ${conn ? 'bật' : 'chưa cấu hình'} · Supabase ${ENV_CFG.sbUrl && ENV_CFG.sbKey ? 'bật' : 'chưa cấu hình'} · Telegram ${ENV_CFG.tgToken ? 'bật' : 'tắt'}`
+    );
+    await hydrateFromSupabase();
+    if (!conn) {
+      log('HELIUS_RPC_URL chưa đặt hoặc chưa hợp lệ → chạy ở chế độ Dashboard + Discovery GeckoTerminal.');
+      return;
+    }
+    state.scannerStarted = true;
+    loop(scanCycle, () => (isThrottled() ? runtimeCfg.scanEverySec * 2 : runtimeCfg.scanEverySec), 'scan');
+    setTimeout(
+      () =>
+        loop(
+          watchCycle,
+          () => {
+            const base = state.watch.size > 8 ? Math.round(runtimeCfg.watchEverySec * 1.5) : runtimeCfg.watchEverySec;
+            return isThrottled() ? base * 2 : base;
+          },
+          'watch'
+        ),
+      15000
+    );
+  } catch (e: unknown) {
+    state.lastError = (e as Error).message;
+    log('startBackgroundBotwall lỗi:', (e as Error).message);
   }
-  state.scannerStarted = true;
-  loop(scanCycle, () => (isThrottled() ? runtimeCfg.scanEverySec * 2 : runtimeCfg.scanEverySec), 'scan');
-  setTimeout(
-    () =>
-      loop(
-        watchCycle,
-        () => {
-          const base = state.watch.size > 8 ? Math.round(runtimeCfg.watchEverySec * 1.5) : runtimeCfg.watchEverySec;
-          return isThrottled() ? base * 2 : base;
-        },
-        'watch'
-      ),
-    15000
-  );
 }
