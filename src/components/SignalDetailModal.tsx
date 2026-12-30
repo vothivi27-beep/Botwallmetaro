@@ -169,10 +169,22 @@ export function SignalDetailModal({
               Thông số Tường ({w?.dexType === 'raydium-clmm' ? 'Raydium CLMM' : 'Meteora DLMM'})
             </h3>
             <dl className="space-y-2 text-xs border-t border-slate-800 pt-2.5">
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <dt className="text-slate-400">Khoảng trống tới mép</dt>
-                <dd className="font-mono text-emerald-300 tabular-nums">
-                  {w?.gapPct != null ? `+${w.gapPct.toFixed(1)}%` : '—'}
+                <dd
+                  className={`font-mono tabular-nums text-right ${
+                    w?.isContinuousWall ? 'text-amber-300' : 'text-emerald-300'
+                  }`}
+                >
+                  {w?.gapPct != null
+                    ? `+${w.gapPct.toFixed(1)}%${w.isContinuousWall ? ' (tường rải)' : ''}`
+                    : '—'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-400">Lần quét gần nhất</dt>
+                <dd className="font-mono text-slate-300 tabular-nums">
+                  {fmtRelativeTime(signal.updatedAt || signal.at)}
                 </dd>
               </div>
               <div className="flex justify-between">

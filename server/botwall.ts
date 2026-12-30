@@ -94,6 +94,7 @@ export const ENV_CFG = {
   gtGapMs: num('GT_MIN_GAP_MS', 2300),
   watchConcurrency: num('WATCH_CONCURRENCY', 3),
   recheckMin: num('RECHECK_MIN', 25),
+  gapRecheckMin: num('GAP_RECHECK_MIN', 10),
   poolCacheMin: num('POOL_CACHE_MIN', 30),
   mintCacheMin: num('MINT_CACHE_MIN', 15),
   frontCumPct: num('FRONT_CUM_PCT', 0.2),
@@ -650,7 +651,7 @@ function pruneState() {
   pruneMap(state.discoverRolling, 300, 4 * 3600000, (v) => v.seenAt);
   pruneMap(state.mintCache, 500, ENV_CFG.mintCacheMin * 60000, (v) => v.at);
   pruneMap(state.poolCache, 80, ENV_CFG.poolCacheMin * 60000, (v) => v.at);
-  pruneMap(state.ownerCache, 200, 20 * 60000, (v) => v.at);
+  pruneMap(state.ownerCache, 200, ENV_CFG.gapRecheckMin * 60000, (v) => v.at);
   pruneMap(state.dexTokenCache, 300, 5 * 60000, (v) => v.at);
   pruneMap(state.gtFeedCache, 20, 15 * 60000, (v) => v.at);
   while (state.seenPools.size > 3000) {
@@ -751,14 +752,31 @@ function buildWallStatsFromRaw(params: {
   quoteDec: number | null;
   activePriceQuote: number;
   frontCumPct: number;
+  binStepUnit?: number;
 }) {
-  const { wall, bidBins, bidQuoteRaw, activeId, supplyRaw, memeDec, quoteDec, activePriceQuote, frontCumPct } = params;
+  const {
+    wall,
+    bidBins,
+    bidQuoteRaw,
+    activeId,
+    supplyRaw,
+    memeDec,
+    quoteDec,
+    activePriceQuote,
+    frontCumPct,
+    binStepUnit = 1,
+  } = params;
   wall.sort((a, b) => a.ratio - b.ratio);
 
   const wallRaw = wall.reduce((s, b) => s + b.meme, 0n);
   const wallPct = supplyRaw > 0n ? Number((wallRaw * 1000000n) / supplyRaw) / 10000 : 0;
 
-  const thr = (supplyRaw * BigInt(Math.max(1, Math.round(frontCumPct * 10000)))) / 1000000n;
+  // Ngưỡng động: với tường nhỏ (vd 0.45% supply), không để frontCumPct=0.2% đẩy "mép tường" ra tận giữa tường.
+  const effectiveFrontPct =
+    wallPct > 0 ? Math.min(frontCumPct, Math.max(0.03, wallPct * 0.15)) : frontCumPct;
+  const thr = (supplyRaw * BigInt(Math.max(1, Math.round(effectiveFrontPct * 10000)))) / 1000000n;
+  const dustBinRaw = supplyRaw > 0n ? supplyRaw / 50000n : 0n; // 0.002% supply per bin
+
   let cum = 0n;
   let front: { id: number; ratio: number; meme: bigint } | null = null;
   for (const b of wall) {
@@ -768,6 +786,32 @@ function buildWallStatsFromRaw(params: {
       break;
     }
   }
+
+  const firstNonDust = wall.find((b) => b.meme >= dustBinRaw) || wall[0] || null;
+  const firstAnyGapPct = firstNonDust ? (firstNonDust.ratio - 1) * 100 : null;
+  const gapPct = front ? (front.ratio - 1) * 100 : null;
+
+  let gapFillRatio: number | null = null;
+  if (front) {
+    const unit = Math.max(1, binStepUnit);
+    const totalSteps = Math.max(0, Math.floor(Math.abs(front.id - activeId) / unit) - 1);
+    if (totalSteps > 0) {
+      let filled = 0;
+      for (const b of wall) {
+        if (b.ratio < front.ratio && b.meme >= dustBinRaw) filled++;
+      }
+      gapFillRatio = Math.min(1, filled / totalSteps);
+    } else {
+      gapFillRatio = 0;
+    }
+  }
+  const isContinuousWall = Boolean(
+    front &&
+      gapPct != null &&
+      gapPct >= 8 &&
+      ((gapFillRatio != null && gapFillRatio >= 0.5) ||
+        (firstAnyGapPct != null && firstAnyGapPct < 3 && wallPct < 0.8 && (gapFillRatio ?? 0) >= 0.35))
+  );
 
   const memeUi = (raw: bigint) => Number(raw) / 10 ** memeDec;
   const wallValueQuote = Number.isFinite(activePriceQuote)
@@ -780,15 +824,32 @@ function buildWallStatsFromRaw(params: {
   const maxWallRatio = wall.length ? Math.min(wall[wall.length - 1].ratio, 3.5) : 2.5;
   const bucketSpanPct = Math.max(4, Math.ceil(((maxWallRatio - 1) * 100) / 24));
 
-  for (const b of bidBins.slice(-6)) {
-    binProfile.push({
-      binId: b.id,
-      ratioPct: Number(((b.ratio - 1) * 100).toFixed(2)),
-      price: Number.isFinite(activePriceQuote) ? sig(activePriceQuote * b.ratio) : null,
-      memePctSupply: 0,
-      quoteAmount: quoteDec != null ? Number(b.quote) / 10 ** quoteDec : 0,
-      side: 'bid',
-    });
+  // Gom Bid theo cụm % giá (âm) để biểu đồ hiện đầy đủ thanh khoản mua bên trái Active 0%
+  if (quoteDec != null && bidBins.length > 0) {
+    const bidSpanPct = 4;
+    const bidBuckets = new Map<number, { binId: number; quote: bigint; ratioSum: number; count: number }>();
+    for (const b of bidBins) {
+      const pct = (b.ratio - 1) * 100; // <= 0
+      if (pct < -60) continue;
+      const key = Math.ceil(pct / bidSpanPct) * bidSpanPct;
+      const cur = bidBuckets.get(key) || { binId: b.id, quote: 0n, ratioSum: 0, count: 0 };
+      cur.quote += b.quote;
+      cur.ratioSum += pct;
+      cur.count += 1;
+      bidBuckets.set(key, cur);
+    }
+    for (const [key, val] of [...bidBuckets.entries()].sort((a, b) => a[0] - b[0]).slice(-16)) {
+      const avgPct = val.ratioSum / val.count;
+      const ratio = 1 + avgPct / 100;
+      binProfile.push({
+        binId: val.binId,
+        ratioPct: Number(key.toFixed(1)),
+        price: Number.isFinite(activePriceQuote) ? sig(activePriceQuote * ratio) : null,
+        memePctSupply: 0,
+        quoteAmount: Number(val.quote) / 10 ** quoteDec,
+        side: 'bid',
+      });
+    }
   }
 
   binProfile.push({
@@ -827,8 +888,11 @@ function buildWallStatsFromRaw(params: {
     wallPct,
     binCount: wall.length,
     frontRatio: front ? front.ratio : null,
-    gapPct: front ? (front.ratio - 1) * 100 : null,
-    firstAnyRatio: wall.length ? wall[0].ratio : null,
+    gapPct,
+    firstAnyRatio: firstNonDust ? firstNonDust.ratio : null,
+    firstAnyGapPct: firstAnyGapPct != null ? sig(firstAnyGapPct, 4) : null,
+    gapFillRatio: gapFillRatio != null ? sig(gapFillRatio, 3) : null,
+    isContinuousWall,
     spanPct: front && wall.length ? (wall[wall.length - 1].ratio / front.ratio - 1) * 100 : null,
     wallIdLo: wall.length ? Math.min(...wall.map((b) => b.id)) : null,
     wallIdHi: wall.length ? Math.max(...wall.map((b) => b.id)) : null,
@@ -897,7 +961,7 @@ async function traceOwners(
   const cacheKey = `${poolKey}:${idLo ?? ''}:${idHi ?? ''}`;
   if (!force && poolKey) {
     const cached = state.ownerCache.get(cacheKey);
-    if (cached && Date.now() - cached.at < 20 * 60000) {
+    if (cached && Date.now() - cached.at < ENV_CFG.gapRecheckMin * 60000) {
       return cached.owners;
     }
   }
@@ -985,8 +1049,9 @@ async function analyzeWall(poolAddr: string, mint: string, { keepPool = false } 
   const coveredPct = (Math.pow(stepF, nUp) - 1) * 100;
   const scanIncomplete = coveredPct < runtimeCfg.minGapPct;
 
-  const lo = memeIsX ? activeId - 70 : activeId - nUp;
-  const hi = memeIsX ? activeId + nUp : activeId + 70;
+  const nDown = 140;
+  const lo = memeIsX ? activeId - nDown : activeId - nUp;
+  const hi = memeIsX ? activeId + nUp : activeId + nDown;
   const r = await withRetry<{ bins?: unknown[] } | unknown[]>(() => pool.getBinsBetweenLowerAndUpperBound(lo, hi), 'getBins');
   const bins = (Array.isArray(r) ? r : r?.bins ?? []) as Array<{
     binId: number;
@@ -1190,6 +1255,7 @@ async function analyzeRaydiumClmmWall(poolAddr: string, mint: string): Promise<W
     quoteDec: quote?.dec ?? null,
     activePriceQuote: activePrice,
     frontCumPct: ENV_CFG.frontCumPct,
+    binStepUnit: tickSpacing,
   });
 
   return {
@@ -1282,6 +1348,11 @@ export function decide(
     );
   } else {
     need(effectiveOneSided !== false, bidRatioMsg);
+  }
+  if (wall.isContinuousWall) {
+    fails.push(
+      `không phải gap rỗng (tường rải đều từ +${(wall.firstAnyGapPct ?? 0).toFixed(1)}%, phủ ${Math.round((wall.gapFillRatio ?? 0) * 100)}% bin)`
+    );
   }
   need(wall.gapPct >= cfg.minGapPct, `mép tường quá gần (+${wall.gapPct.toFixed(0)}%)`);
   need(wall.gapPct <= cfg.maxGapPct, `mép tường quá xa (+${wall.gapPct.toFixed(0)}%)`);
@@ -2598,7 +2669,9 @@ async function discoverForScan() {
       if (c.isNewPool) return true;
       const seenRpcAt = state.seen.get(c.mint) || 0;
       const seenNoWallAt = state.seenNoWall.get(c.mint) || 0;
-      if (seenRpcAt > 0 && now - seenRpcAt <= ENV_CFG.recheckMin * 60000) return false;
+      const isTrackedGap = state.gapSaved.has(c.mint) || state.latest.has(c.mint);
+      const rpcCooldownMin = isTrackedGap ? ENV_CFG.gapRecheckMin : ENV_CFG.recheckMin;
+      if (seenRpcAt > 0 && now - seenRpcAt <= rpcCooldownMin * 60000) return false;
       if (seenNoWallAt > 0 && now - seenNoWallAt <= 10 * 60000) return false;
       return true;
     })

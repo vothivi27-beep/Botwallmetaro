@@ -64,6 +64,9 @@ export interface WallAnalysis {
   frontRatio: number | null;
   gapPct: number | null;
   firstAnyRatio: number | null;
+  firstAnyGapPct?: number | null;
+  gapFillRatio?: number | null;
+  isContinuousWall?: boolean;
   spanPct: number | null;
   wallIdLo: number | null;
   wallIdHi: number | null;
