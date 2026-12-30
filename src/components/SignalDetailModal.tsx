@@ -1,7 +1,18 @@
 import { useState } from 'react';
 import { Check, Copy, ExternalLink, X } from 'lucide-react';
 import type { WallSignalRecord } from '../types/wall';
-import { debotUrl, debotWalletUrl, fmtAgeMin, fmtPrice, fmtRelativeTime, fmtUsd, shortAddr, statusMeta } from '../utils/format';
+import {
+  assessMainFlow,
+  debotUrl,
+  debotWalletUrl,
+  fmtAgeMin,
+  fmtPrice,
+  fmtRelativeTime,
+  fmtUsd,
+  mainDexLabel,
+  shortAddr,
+  statusMeta,
+} from '../utils/format';
 import { BinWallChart } from './BinWallChart';
 
 interface SignalDetailModalProps {
@@ -285,37 +296,111 @@ export function SignalDetailModal({
           </div>
 
           <div>
-            <h3 className="text-sm font-semibold text-slate-200 mb-2.5">Thị trường & Dòng tiền</h3>
-            <dl className="space-y-2 text-xs border-t border-slate-800 pt-2.5">
-              <div className="flex justify-between">
-                <dt className="text-slate-400">Vốn hóa (MC / FDV)</dt>
-                <dd className="font-mono text-slate-100 tabular-nums">{fmtUsd(m?.mc)}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-400">Thanh khoản (LP)</dt>
-                <dd className="font-mono text-slate-100 tabular-nums">{fmtUsd(m?.liqUsd)}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-400">Volume 1 giờ</dt>
-                <dd className="font-mono text-slate-100 tabular-nums">{fmtUsd(m?.vol1h)}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-400">Tỷ lệ Mua/Bán 1h</dt>
-                <dd className="font-mono text-slate-100 tabular-nums">
-                  {m?.bs != null ? `${m.bs.toFixed(2)} (${m.buyers1h} buyers)` : '—'}
-                </dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-400">Biến động 5p / 1h</dt>
-                <dd className="font-mono text-slate-100 tabular-nums">
-                  {m ? `${m.chg5m.toFixed(1)}% / ${m.chg1h.toFixed(1)}%` : '—'}
-                </dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-400">Tuổi pool</dt>
-                <dd className="font-mono text-slate-100 tabular-nums">{fmtAgeMin(m?.ageMin)}</dd>
-              </div>
-            </dl>
+            <h3 className="text-sm font-semibold text-slate-200 mb-2.5">
+              Dòng tiền Pool chính & Thị trường
+            </h3>
+            {(() => {
+              const flow = m ? assessMainFlow(m) : null;
+              return (
+                <div className="space-y-2.5 border-t border-slate-800 pt-2.5">
+                  {flow && (
+                    <div className={`px-2.5 py-2 rounded-md border text-xs ${flow.cls}`}>
+                      <div className="font-semibold">{flow.label}</div>
+                      <div className="text-[11px] opacity-90 mt-0.5">{flow.note}</div>
+                    </div>
+                  )}
+                  <dl className="space-y-2 text-xs">
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-400">Pool chính (dẫn giá)</dt>
+                      <dd className="font-mono text-slate-100 text-right tabular-nums">
+                        {mainDexLabel(m?.mainDex)}
+                        {m?.mainLiqSharePct != null ? ` (${m.mainLiqSharePct.toFixed(0)}% LP)` : ''}
+                      </dd>
+                    </div>
+                    {m && m.mainIsSameAsWall === false && (
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-slate-400">Pool tường phụ</dt>
+                        <dd className="font-mono text-amber-300 text-right tabular-nums">
+                          {fmtUsd(m.wallPoolLiqUsd)} LP · {fmtUsd(m.wallPoolVol1h)}/1h
+                          {m.wallPoolLiqSharePct != null ? ` (${m.wallPoolLiqSharePct.toFixed(0)}%)` : ''}
+                        </dd>
+                      </div>
+                    )}
+                    <div className="flex justify-between">
+                      <dt className="text-slate-400">Vốn hóa (MC / FDV)</dt>
+                      <dd className="font-mono text-slate-100 tabular-nums">{fmtUsd(m?.mc)}</dd>
+                    </div>
+                    <div className="flex justify-between">
+                      <dt className="text-slate-400">Thanh khoản pool chính (LP)</dt>
+                      <dd className="font-mono text-slate-100 tabular-nums">{fmtUsd(m?.liqUsd)}</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-400">Volume 5p / 1h / 24h</dt>
+                      <dd className="font-mono text-slate-100 tabular-nums text-right">
+                        {m?.vol5m != null ? fmtUsd(m.vol5m) : '—'} / {fmtUsd(m?.vol1h)} /{' '}
+                        {m?.vol24h != null ? fmtUsd(m.vol24h) : '—'}
+                      </dd>
+                    </div>
+                    {m?.volAccel != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-slate-400">Nhịp tiền 5p so với TB 1h</dt>
+                        <dd
+                          className={`font-mono tabular-nums ${
+                            m.volAccel >= 1.3
+                              ? 'text-emerald-300'
+                              : m.volAccel < 0.5
+                                ? 'text-rose-300'
+                                : 'text-slate-200'
+                          }`}
+                        >
+                          {m.volAccel.toFixed(2)}x
+                        </dd>
+                      </div>
+                    )}
+                    {m?.volToLiq1h != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-slate-400">Vòng quay Vol 1h / LP</dt>
+                        <dd className="font-mono text-slate-100 tabular-nums">
+                          {m.volToLiq1h.toFixed(2)}x
+                        </dd>
+                      </div>
+                    )}
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-400">Mua / Bán 5p (lệnh)</dt>
+                      <dd className="font-mono text-slate-100 tabular-nums">
+                        {m?.buys5m != null || m?.sells5m != null
+                          ? `${m?.buys5m ?? 0} / ${m?.sells5m ?? 0}`
+                          : '—'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-400">Tỷ lệ Mua/Bán 1h</dt>
+                      <dd className="font-mono text-slate-100 tabular-nums text-right">
+                        {m?.bs != null
+                          ? `${m.bs.toFixed(2)}${
+                              m.buys1h != null && m.sells1h != null
+                                ? ` (${m.buys1h}/${m.sells1h})`
+                                : m.buyers1h > 0
+                                  ? ` (${m.buyers1h} buyers)`
+                                  : ''
+                            }`
+                          : '—'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between">
+                      <dt className="text-slate-400">Biến động 5p / 1h</dt>
+                      <dd className="font-mono text-slate-100 tabular-nums">
+                        {m ? `${m.chg5m.toFixed(1)}% / ${m.chg1h.toFixed(1)}%` : '—'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between">
+                      <dt className="text-slate-400">Tuổi pool</dt>
+                      <dd className="font-mono text-slate-100 tabular-nums">{fmtAgeMin(m?.ageMin)}</dd>
+                    </div>
+                  </dl>
+                </div>
+              );
+            })()}
           </div>
         </div>
 

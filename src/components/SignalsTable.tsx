@@ -1,7 +1,17 @@
 import { useMemo, useState } from 'react';
 import { ExternalLink, RefreshCw, Search } from 'lucide-react';
 import type { DiscoverCandidate, RecentEvaluation, WallSignalRecord } from '../types/wall';
-import { debotUrl, fmtAgeMin, fmtRelativeTime, fmtTimeRemaining, fmtUsd, shortAddr, statusMeta } from '../utils/format';
+import {
+  assessMainFlow,
+  debotUrl,
+  fmtAgeMin,
+  fmtRelativeTime,
+  fmtTimeRemaining,
+  fmtUsd,
+  mainDexLabel,
+  shortAddr,
+  statusMeta,
+} from '../utils/format';
 
 interface SignalsTableProps {
   signals: WallSignalRecord[];
@@ -241,6 +251,28 @@ export function SignalsTable({
                           {fmtUsd(item.market?.mc)} / {fmtUsd(item.market?.liqUsd)}
                         </span>
                       </div>
+
+                      {item.market && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-300 tabular-nums">
+                          <span>Pool chính: {mainDexLabel(item.market.mainDex)}</span>
+                          <span className="text-slate-600">·</span>
+                          <span>
+                            Vol {item.market.vol5m != null ? `5p ${fmtUsd(item.market.vol5m)} / ` : ''}1h{' '}
+                            {fmtUsd(item.market.vol1h)}
+                          </span>
+                          <span className="text-slate-600">·</span>
+                          {(() => {
+                            const flow = assessMainFlow(item.market);
+                            const color =
+                              flow.short === 'Tiền khỏe'
+                                ? 'text-emerald-300'
+                                : flow.short === 'Tiền yếu'
+                                  ? 'text-rose-300'
+                                  : 'text-amber-200';
+                            return <span className={color}>{flow.short}</span>;
+                          })()}
+                        </div>
+                      )}
 
                       {tags.length > 0 && (
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono">

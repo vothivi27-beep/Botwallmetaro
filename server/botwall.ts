@@ -1698,7 +1698,10 @@ interface DsPairRaw {
   baseToken?: { address?: string; symbol?: string };
   quoteToken?: { address?: string; symbol?: string };
   priceUsd?: string;
-  txns?: { h1?: { buys?: number; sells?: number } };
+  txns?: {
+    m5?: { buys?: number; sells?: number };
+    h1?: { buys?: number; sells?: number };
+  };
   volume?: { m5?: number; h1?: number; h24?: number };
   priceChange?: { m5?: number; h1?: number };
   liquidity?: { usd?: number };
@@ -1725,6 +1728,8 @@ function dsPairToPool(p: DsPairRaw): ParsedGtPool {
       dex = 'meteora-damm-v2';
     }
   }
+  const buys5m = n(p.txns?.m5?.buys);
+  const sells5m = n(p.txns?.m5?.sells);
   const buys = n(p.txns?.h1?.buys);
   const sells = n(p.txns?.h1?.sells);
   return {
@@ -1739,7 +1744,10 @@ function dsPairToPool(p: DsPairRaw): ParsedGtPool {
     priceUsd: n(p.priceUsd),
     vol: { m5: n(p.volume?.m5), h1: n(p.volume?.h1), h24: n(p.volume?.h24) },
     chg: { m5: n(p.priceChange?.m5), h1: n(p.priceChange?.h1), h24: 0 },
-    tx: { m5: { buys: 0, sells: 0, buyers: 0, sellers: 0 }, h1: { buys, sells, buyers: 0, sellers: 0 } },
+    tx: {
+      m5: { buys: buys5m, sells: sells5m, buyers: 0, sellers: 0 },
+      h1: { buys, sells, buyers: 0, sellers: 0 },
+    },
   };
 }
 
@@ -2017,7 +2025,12 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
           h24: Math.max(prev.vol.h24, p.vol.h24),
         },
         tx: {
-          m5: prev.tx.m5,
+          m5: {
+            buys: Math.max(prev.tx.m5.buys, p.tx.m5.buys),
+            sells: Math.max(prev.tx.m5.sells, p.tx.m5.sells),
+            buyers: Math.max(prev.tx.m5.buyers, p.tx.m5.buyers),
+            sellers: Math.max(prev.tx.m5.sellers, p.tx.m5.sellers),
+          },
           h1: {
             buys: Math.max(prev.tx.h1.buys, p.tx.h1.buys),
             sells: Math.max(prev.tx.h1.sells, p.tx.h1.sells),
@@ -2039,7 +2052,12 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
 
   const created = pools.map((p) => p.createdAt).filter((x): x is number => Boolean(x));
   const ageMin = created.length ? Math.max(0, (Date.now() - Math.min(...created)) / 60000) : null;
+  const m5 = main.tx.m5;
   const h1 = main.tx.h1;
+  const totalLiqUsd = mine.reduce((s, p) => s + Math.max(0, p.liqUsd), 0);
+  const volAccel = main.vol.h1 > 0 && main.vol.m5 >= 0 ? sig(main.vol.m5 / (main.vol.h1 / 12), 3) : null;
+  const volToLiq1h = main.liqUsd > 0 ? sig(main.vol.h1 / main.liqUsd, 3) : null;
+  const mainLiqSharePct = totalLiqUsd > 0 ? sig((main.liqUsd / totalLiqUsd) * 100, 3) : null;
   const pumpGraduated =
     mint.endsWith('pump') && !/^pumpfun$/i.test(main.dex) && main.mc >= Math.min(runtimeCfg.minMcUsd, 40000);
   const tags = mergeTags(dsSnap.tags, { pumpGraduated });
@@ -2050,6 +2068,15 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
     priceUsd: main.priceUsd,
     ageMin,
     vol1h: main.vol.h1,
+    vol5m: main.vol.m5,
+    vol24h: main.vol.h24,
+    buys5m: m5.buys,
+    sells5m: m5.sells,
+    buys1h: h1.buys,
+    sells1h: h1.sells,
+    volAccel,
+    volToLiq1h,
+    mainLiqSharePct,
     bs: h1.sells > 0 ? Math.min(5, h1.buys / h1.sells) : h1.buys > 0 ? 3 : 0,
     buyers1h: h1.buyers,
     chg5m: main.chg.m5,
@@ -2147,6 +2174,14 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
     const errMsg = lastAnalyzeErr ? `không đọc được bin (${lastAnalyzeErr.slice(0, 90)})` : 'không đọc được bin';
     return { mint, symbol, score: 0, status: 'SKIP', reason: errMsg, fails: [errMsg], market };
   }
+
+  const wallPoolMeta = byAddr.get(best.pool);
+  const totalLiqAll = mine.reduce((s, p) => s + Math.max(0, p.liqUsd), 0);
+  market.mainIsSameAsWall = best.pool === main.address;
+  market.wallPoolLiqUsd = wallPoolMeta ? sig(wallPoolMeta.liqUsd, 5) : null;
+  market.wallPoolVol1h = wallPoolMeta ? sig(wallPoolMeta.vol.h1, 5) : null;
+  market.wallPoolLiqSharePct =
+    wallPoolMeta && totalLiqAll > 0 ? sig((wallPoolMeta.liqUsd / totalLiqAll) * 100, 3) : null;
 
   let d = decide(market, best);
   const shouldTraceOwners =
