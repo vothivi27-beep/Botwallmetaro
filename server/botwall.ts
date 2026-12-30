@@ -16,6 +16,8 @@ import type {
   MarketMetrics,
   OverviewResponse,
   RecentEvaluation,
+  RevivalCandidate,
+  RevivalStage,
   RuntimeFilterConfig,
   SignalStatus,
   TradePlan,
@@ -341,6 +343,7 @@ const state = {
   watch: new Map<string, InternalWatchItem>(),
   latest: new Map<string, WallSignalRecord>(),
   gapSaved: new Map<string, WallSignalRecord>(),
+  revivalSaved: new Map<string, RevivalCandidate>(),
   captureStats: new Map<string, CaptureStatInternal>(),
   events: [] as WallEventRecord[],
   recentEvaluations: [] as RecentEvaluation[],
@@ -647,6 +650,7 @@ function pruneState() {
   pruneMap(state.alerted, 1000, 24 * 3600000, (ts) => ts);
   pruneMap(state.latest, 300, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
   pruneMap(state.gapSaved, 500, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
+  pruneMap(state.revivalSaved, 80, 6 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
   pruneMap(state.captureStats, 600, CAPTURE_STATS_TTL_MS, (v) => v.lastAt);
   pruneMap(state.discoverRolling, 300, 4 * 3600000, (v) => v.seenAt);
   pruneMap(state.mintCache, 500, ENV_CFG.mintCacheMin * 60000, (v) => v.at);
@@ -1703,7 +1707,7 @@ interface DsPairRaw {
     h1?: { buys?: number; sells?: number };
   };
   volume?: { m5?: number; h1?: number; h24?: number };
-  priceChange?: { m5?: number; h1?: number };
+  priceChange?: { m5?: number; h1?: number; h24?: number };
   liquidity?: { usd?: number };
   fdv?: number;
   marketCap?: number;
@@ -1743,7 +1747,7 @@ function dsPairToPool(p: DsPairRaw): ParsedGtPool {
     mc: n(p.marketCap) || n(p.fdv),
     priceUsd: n(p.priceUsd),
     vol: { m5: n(p.volume?.m5), h1: n(p.volume?.h1), h24: n(p.volume?.h24) },
-    chg: { m5: n(p.priceChange?.m5), h1: n(p.priceChange?.h1), h24: 0 },
+    chg: { m5: n(p.priceChange?.m5), h1: n(p.priceChange?.h1), h24: n(p.priceChange?.h24) },
     tx: {
       m5: { buys: buys5m, sells: sells5m, buyers: 0, sellers: 0 },
       h1: { buys, sells, buyers: 0, sellers: 0 },
@@ -2524,6 +2528,9 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
 
   const now = Date.now();
   const minFeedLiq = Math.min(5000, runtimeCfg.minLiqUsd);
+  // Quét nhánh phụ "Hồi sinh / Breakout" (0 credit Helius, 0 ghi Supabase) trên dữ liệu DexScreener/GT sẵn có
+  recordRevivalsFromPools([...gtPoolsParsed, ...meteoraPools, ...raydiumPools], ds, now);
+
   // Filter out dead tokens (Vol 1h < $300 or micro-LP < $5K without liquid main pool) and record capture hits
   const freshActive: DiscoverCandidate[] = [];
   for (const item of byMint.values()) {
@@ -2576,6 +2583,271 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
   });
   state.discoverCache = { at: now, items };
   return items;
+}
+
+const REVIVAL_MIN_AGE_MIN = 1440; // 1 ngày
+const REVIVAL_MAX_AGE_MIN = 43200; // 30 ngày
+const REVIVAL_MIN_LIQ_USD = 10000;
+const REVIVAL_MIN_MC_USD = 20000;
+const REVIVAL_MIN_VOL_24H = 3000;
+const REVIVAL_MIN_VOL_1H = 500;
+const REVIVAL_MIN_TX_5M = 3;
+
+function recordRevivalsFromPools(
+  extraPools: ParsedGtPool[],
+  ds: { tags: Map<string, DexPaidTags>; pairsByMint: Map<string, DsPairRaw[]> },
+  now = Date.now()
+) {
+  const bestPoolByMint = new Map<string, ParsedGtPool>();
+  const wallDexMints = new Set<string>();
+  const track = (p: ParsedGtPool) => {
+    const mint = memeMintOf(p);
+    if (!mint || !p.address) return;
+    if (isDlmmDex(p.dex) || isClmmDex(p.dex)) wallDexMints.add(mint);
+    const cur = bestPoolByMint.get(mint);
+    const isBase = p.baseMint === mint;
+    const curBase = cur ? cur.baseMint === mint : false;
+    if (!cur || (isBase && !curBase) || (isBase === curBase && p.liqUsd > cur.liqUsd)) {
+      bestPoolByMint.set(mint, p);
+    }
+  };
+  for (const p of extraPools) track(p);
+  for (const pairs of ds.pairsByMint.values()) {
+    for (const raw of pairs) track(dsPairToPool(raw));
+  }
+  for (const [mint, mainPool] of bestPoolByMint) {
+    const evalRevival = evaluateRevivalFromPool(
+      mint,
+      mainPool,
+      ds.tags.get(mint),
+      wallDexMints.has(mint),
+      state.revivalSaved.get(mint),
+      now
+    );
+    if (evalRevival) {
+      state.revivalSaved.set(mint, evalRevival);
+    }
+  }
+  pruneMap(state.revivalSaved, 80, 6 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
+}
+
+export function evaluateRevivalFromPool(
+  mint: string,
+  p: ParsedGtPool,
+  tags: DexPaidTags | undefined,
+  hasMeteoraWallDex: boolean,
+  prev: RevivalCandidate | undefined,
+  now = Date.now()
+): RevivalCandidate | null {
+  const ageMin = p.createdAt ? Math.max(0, (now - p.createdAt) / 60000) : null;
+  if (ageMin == null || ageMin < REVIVAL_MIN_AGE_MIN || ageMin > REVIVAL_MAX_AGE_MIN) return null;
+
+  const maxMc = Math.max(runtimeCfg.maxMcUsd, 5_000_000);
+  if (p.liqUsd < REVIVAL_MIN_LIQ_USD) return null;
+  if (p.mc < REVIVAL_MIN_MC_USD || p.mc > maxMc) return null;
+  if (p.vol.h24 < REVIVAL_MIN_VOL_24H || p.vol.h1 < REVIVAL_MIN_VOL_1H) return null;
+
+  const buys5m = p.tx.m5.buys;
+  const sells5m = p.tx.m5.sells;
+  const buys1h = p.tx.h1.buys;
+  const sells1h = p.tx.h1.sells;
+  if (buys5m + sells5m < REVIVAL_MIN_TX_5M) return null;
+
+  const avgHourlyVol = p.vol.h24 > 0 ? p.vol.h24 / 24 : 0;
+  const hourlyExpansion = avgHourlyVol > 0 ? p.vol.h1 / avgHourlyVol : null;
+  const m5Share1h = p.vol.h1 > 0 ? p.vol.m5 / p.vol.h1 : null;
+  const m5VsBaseline = avgHourlyVol > 0 ? (p.vol.m5 * 12) / avgHourlyVol : null;
+  const turnover1h = p.liqUsd > 0 ? p.vol.h1 / p.liqUsd : null;
+  const bs5m = sells5m > 0 ? Math.min(5, buys5m / sells5m) : buys5m > 0 ? 3 : 0;
+  const bs1h = sells1h > 0 ? Math.min(5, buys1h / sells1h) : buys1h > 0 ? 3 : 0;
+
+  const dexPaid = Boolean(tags?.dexPaid);
+  const dexAd = Boolean(tags?.dexAd);
+  const dexBar = Boolean(tags?.dexBar);
+  const dexCto = Boolean(tags?.dexCto);
+  const boostAmount = tags?.boostAmount ?? 0;
+  const hasCatalyst = dexPaid || dexAd || dexBar || dexCto || boostAmount > 0;
+  const hasStrongSurge =
+    hourlyExpansion != null && m5VsBaseline != null && hourlyExpansion >= 1.5 && m5VsBaseline >= 2.2;
+
+  if (!hasCatalyst && !hasStrongSurge) return null;
+
+  const reasons: string[] = [];
+  const warnings: string[] = [];
+
+  // 1) Điểm chất xúc tác (tối đa 28)
+  let catalystPts = 0;
+  if (dexCto) {
+    catalystPts += 12;
+    reasons.push('CTO cộng đồng tiếp quản');
+  }
+  if (boostAmount > 0) {
+    catalystPts += boostAmount >= 50 ? 14 : boostAmount >= 10 ? 11 : 8;
+    reasons.push(`Dex Boost x${boostAmount}`);
+  }
+  if (dexPaid) {
+    catalystPts += 8;
+    reasons.push('Dex Paid');
+  } else if (dexAd || dexBar) {
+    catalystPts += 6;
+    reasons.push(dexBar ? 'Dex Bar' : 'Dex AD');
+  }
+  catalystPts = Math.min(28, catalystPts);
+
+  // 2) Gia tốc volume đa khung thời gian (tối đa 38): m5 vs avgHourly & h1 vs avgHourly
+  let velocityPts = 0;
+  if (m5VsBaseline != null) {
+    if (m5VsBaseline >= 5) {
+      velocityPts += 22;
+      reasons.push(`Tốc độ Vol 5p x${m5VsBaseline.toFixed(1)} TB 24h`);
+    } else if (m5VsBaseline >= 3) {
+      velocityPts += 18;
+      reasons.push(`Tốc độ Vol 5p x${m5VsBaseline.toFixed(1)} TB 24h`);
+    } else if (m5VsBaseline >= 2.2) {
+      velocityPts += 14;
+      reasons.push(`Tốc độ Vol 5p x${m5VsBaseline.toFixed(1)} TB 24h`);
+    } else if (m5VsBaseline >= 1.5) {
+      velocityPts += 9;
+      reasons.push(`Vol 5p nhích x${m5VsBaseline.toFixed(1)} TB 24h`);
+    }
+  }
+  if (hourlyExpansion != null) {
+    if (hourlyExpansion >= 3) {
+      velocityPts += 10;
+      reasons.push(`Vol 1h x${hourlyExpansion.toFixed(1)} TB 24h`);
+    } else if (hourlyExpansion >= 2) {
+      velocityPts += 8;
+      reasons.push(`Vol 1h x${hourlyExpansion.toFixed(1)} TB 24h`);
+    } else if (hourlyExpansion >= 1.4) {
+      velocityPts += 5;
+      reasons.push(`Vol 1h x${hourlyExpansion.toFixed(1)} TB 24h`);
+    }
+  }
+  if (m5Share1h != null) {
+    if (m5Share1h >= 0.25) {
+      velocityPts += 6;
+      reasons.push(`5p chiếm ${Math.round(m5Share1h * 100)}% Vol 1h`);
+    } else if (m5Share1h >= 0.16) {
+      velocityPts += 4;
+      reasons.push(`5p chiếm ${Math.round(m5Share1h * 100)}% Vol 1h`);
+    } else if (m5Share1h >= 0.12) {
+      velocityPts += 2;
+    }
+  }
+  velocityPts = Math.min(38, velocityPts);
+
+  // 3) Áp lực mua thực thời (ưu tiên 5p tránh B/S 1h cũ kéo tụt, tối đa 18)
+  let buyPts = 0;
+  if (bs5m >= 1.5 && buys5m >= 4) {
+    buyPts += 12;
+    reasons.push(`Mua/Bán 5p khỏe (${buys5m}/${sells5m})`);
+  } else if (bs5m >= 1.1) {
+    buyPts += 8;
+    reasons.push(`Mua/Bán 5p dương (${buys5m}/${sells5m})`);
+  } else if (bs5m >= 0.85) {
+    buyPts += 4;
+  } else if (sells5m >= 4) {
+    warnings.push(`Bán 5p áp đảo mua (${buys5m}/${sells5m})`);
+  }
+  if (bs1h >= 1.2) buyPts += 4;
+  else if (bs1h >= 0.9) buyPts += 2;
+  buyPts = Math.min(18, buyPts);
+
+  // 4) Giai đoạn phá nền & chống mua đuổi (tối đa 16)
+  let stage: RevivalStage = 'BASE';
+  let timingPts = 0;
+  const chg5m = p.chg.m5;
+  const chg1h = p.chg.h1;
+  const chg24h = p.chg.h24;
+
+  if (chg5m <= -12 || chg1h <= -20) {
+    stage = 'EXTENDED';
+    timingPts = -12;
+    warnings.push('Đang xả mạnh — dễ là bẫy xả ngược');
+  } else if (chg1h > 65 || chg24h >= 120) {
+    stage = 'EXTENDED';
+    timingPts = 2;
+    warnings.push('Giá đã bay xa khỏi nền — rủi ro mua đuổi cao');
+  } else if (chg1h > 30) {
+    stage = 'MOMENTUM';
+    timingPts = 9;
+    warnings.push('Đã tăng mạnh trong 1h — cân nhắc chờ nhịp chỉnh');
+  } else if (chg5m > 0 && chg1h >= -2 && chg1h <= 30) {
+    stage = 'EARLY';
+    timingPts = 16;
+    reasons.push('Giá mới chớm bật khỏi nền');
+  } else {
+    stage = 'BASE';
+    timingPts = hasCatalyst && (m5VsBaseline ?? 0) >= 1.4 ? 10 : 5;
+    if (hasCatalyst) reasons.push('Còn nằm sát nền tích lũy');
+  }
+
+  // Cảnh báo thực chiến cho kèo hồi sinh
+  if (boostAmount >= 10 && !dexCto) {
+    warnings.push('Có Boost trả phí — soi ví top kẻo bị xả ngược');
+  }
+  if (p.liqUsd > 0 && p.mc / p.liqUsd > 12) {
+    warnings.push(`MC/LP cao (${(p.mc / p.liqUsd).toFixed(1)}x) — trượt giá lớn`);
+  }
+  if (hasMeteoraWallDex) {
+    reasons.push('Có pool phụ Meteora/CLMM');
+  }
+
+  const score = Math.max(0, Math.min(100, Math.round(catalystPts + velocityPts + buyPts + timingPts)));
+  const activeVelocity = (m5VsBaseline ?? 0) >= 1.5 || (hourlyExpansion ?? 0) >= 1.4;
+  if (score < 42 || (!activeVelocity && !(hasCatalyst && stage === 'EARLY'))) {
+    return null;
+  }
+
+  const nowIso = new Date(now).toISOString();
+  const priceUsd = p.priceUsd > 0 ? p.priceUsd : prev?.priceUsd ?? 0;
+  const firstPriceUsd = prev && prev.firstPriceUsd > 0 ? prev.firstPriceUsd : priceUsd;
+  const peakPriceUsd = Math.max(prev?.peakPriceUsd ?? 0, priceUsd);
+  const gainSinceSeenPct =
+    firstPriceUsd > 0 && priceUsd > 0 ? sig(((priceUsd - firstPriceUsd) / firstPriceUsd) * 100, 3) : 0;
+  const symbol = (p.name.split(' / ')[0] || mint.slice(0, 6)).replace(/^\$/, '');
+
+  return {
+    mint,
+    symbol,
+    poolAddress: p.address,
+    mainDex: p.dex || 'unknown',
+    stage,
+    score,
+    mc: p.mc,
+    liqUsd: p.liqUsd,
+    priceUsd,
+    ageMin,
+    vol5m: p.vol.m5,
+    vol1h: p.vol.h1,
+    vol24h: p.vol.h24,
+    buys5m,
+    sells5m,
+    buys1h,
+    sells1h,
+    bs5m: sig(bs5m, 3) ?? 0,
+    bs1h: sig(bs1h, 3) ?? 0,
+    chg5m,
+    chg1h,
+    chg24h,
+    hourlyExpansion: hourlyExpansion != null ? sig(hourlyExpansion, 3) : null,
+    m5Share1h: m5Share1h != null ? sig(m5Share1h, 3) : null,
+    m5VsBaseline: m5VsBaseline != null ? sig(m5VsBaseline, 3) : null,
+    turnover1h: turnover1h != null ? sig(turnover1h, 3) : null,
+    hasMeteoraWallDex,
+    dexPaid,
+    dexAd,
+    dexBar,
+    dexCto,
+    boostAmount: boostAmount || undefined,
+    reasons,
+    warnings,
+    firstSeenAt: prev?.firstSeenAt || nowIso,
+    firstPriceUsd,
+    peakPriceUsd,
+    gainSinceSeenPct: gainSinceSeenPct ?? 0,
+    updatedAt: nowIso,
+  };
 }
 
 async function discoverForScan() {
@@ -2670,6 +2942,7 @@ async function discoverForScan() {
       considerPool(dsPairToPool(raw), ds.tags.get(mint));
     }
   }
+  recordRevivalsFromPools([...gtPoolsParsed, ...meteoraPools, ...raydiumPools], ds, Date.now());
   for (const p of [...meteoraPools, ...raydiumPools]) {
     const mint = memeMintOf(p);
     considerPool(p, mint ? ds.tags.get(mint) : undefined);
@@ -3075,6 +3348,15 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
               (b.wall?.gapPct ?? 0) - (a.wall?.gapPct ?? 0)
           )
           .slice(0, 200)
+      : [],
+    revivals: canReadData
+      ? [...state.revivalSaved.values()]
+          .sort((a, b) => {
+            const stageRank = (s: RevivalStage) =>
+              s === 'EARLY' ? 3 : s === 'BASE' ? 2 : s === 'MOMENTUM' ? 1 : 0;
+            return stageRank(b.stage) - stageRank(a.stage) || b.score - a.score || (b.m5VsBaseline ?? 0) - (a.m5VsBaseline ?? 0);
+          })
+          .slice(0, 40)
       : [],
     watching: canReadData
       ? [...state.watch.values()].map((w) => ({ ...w, flags: [...w.flags] }))

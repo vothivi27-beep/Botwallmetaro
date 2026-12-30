@@ -1,14 +1,21 @@
 import { useMemo, useState } from 'react';
 import { ExternalLink, RefreshCw, Search } from 'lucide-react';
-import type { DiscoverCandidate, RecentEvaluation, WallSignalRecord } from '../types/wall';
+import type {
+  DiscoverCandidate,
+  RecentEvaluation,
+  RevivalCandidate,
+  WallSignalRecord,
+} from '../types/wall';
 import {
   assessMainFlow,
   debotUrl,
   fmtAgeMin,
+  fmtPct,
   fmtRelativeTime,
   fmtTimeRemaining,
   fmtUsd,
   mainDexLabel,
+  revivalStageMeta,
   shortAddr,
   statusMeta,
 } from '../utils/format';
@@ -16,6 +23,7 @@ import {
 interface SignalsTableProps {
   signals: WallSignalRecord[];
   gapSaved?: WallSignalRecord[];
+  revivals?: RevivalCandidate[];
   recentEvaluations: RecentEvaluation[];
   discoverItems: DiscoverCandidate[];
   discoverLoading: boolean;
@@ -27,7 +35,7 @@ interface SignalsTableProps {
   scanning: boolean;
 }
 
-type StatusFilter = 'ALL' | 'SIGNAL' | 'WATCH' | 'GAP' | 'CLOSED' | 'RECENT';
+type StatusFilter = 'ALL' | 'SIGNAL' | 'WATCH' | 'GAP' | 'REVIVAL' | 'CLOSED' | 'RECENT';
 type FeedFilter = 'ALL' | 'WALL_DEX' | 'PUMPSWAP' | 'RAYDIUM' | 'DEX_PAID' | 'BOOST' | 'PUMP_KEY';
 
 function formatDexTags(item: {
@@ -51,6 +59,7 @@ function formatDexTags(item: {
 export function SignalsTable({
   signals,
   gapSaved = [],
+  revivals = [],
   recentEvaluations,
   discoverItems,
   discoverLoading,
@@ -90,6 +99,14 @@ export function SignalsTable({
     });
   }, [gapSaved, query]);
 
+  const filteredRevivals = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return revivals.filter((r) => {
+      if (!q) return true;
+      return r.symbol.toLowerCase().includes(q) || r.mint.toLowerCase().includes(q);
+    });
+  }, [revivals, query]);
+
   const filteredRecent = useMemo(() => {
     const q = query.trim().toLowerCase();
     return recentEvaluations.filter((item) => {
@@ -124,7 +141,9 @@ export function SignalsTable({
                 ? `${filteredRecent.length} / ${recentEvaluations.length} CA`
                 : filter === 'GAP'
                   ? `${filteredGap.length} / ${gapSaved.length} ca (lưu 3 ngày)`
-                  : `${filtered.length} / ${signals.length} kèo`}
+                  : filter === 'REVIVAL'
+                    ? `${filteredRevivals.length} / ${revivals.length} ca (0 credit)`
+                    : `${filtered.length} / ${signals.length} kèo`}
             </span>
           </div>
 
@@ -136,6 +155,7 @@ export function SignalsTable({
                   ['SIGNAL', 'SIGNAL'],
                   ['WATCH', 'WATCH'],
                   ['GAP', `Có Gap (${gapSaved.length})`],
+                  ['REVIVAL', `Hồi sinh (${revivals.length})`],
                   ['CLOSED', 'Đã đóng'],
                   ['RECENT', `Vừa quét (${recentEvaluations.length})`],
                 ] as const
@@ -405,6 +425,264 @@ export function SignalsTable({
                                 e.stopPropagation();
                                 onInspectMint(item.mint);
                               }}
+                              className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                            >
+                              Phân tích CA
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )
+        ) : filter === 'REVIVAL' ? (
+          filteredRevivals.length === 0 ? (
+            <div className="p-6 sm:p-10 text-center">
+              <p className="text-sm text-slate-300 font-medium">
+                {revivals.length === 0
+                  ? 'Chưa có coin cũ hồi sinh đạt ngưỡng gia tốc volume'
+                  : 'Không có ca hồi sinh nào khớp từ khóa'}
+              </p>
+              <p className="text-xs text-slate-400 mt-1.5 max-w-lg mx-auto">
+                Nhánh phụ chạy miễn phí trên dữ liệu DexScreener (0 credit Helius, 0 ghi Supabase): tự bắt coin tuổi 1–30 ngày, LP ≥ $10K có CTO / Dex Paid / Boost hoặc gia tốc Vol 5p so với trung bình 24h.
+              </p>
+              <button
+                type="button"
+                disabled={discoverLoading}
+                onClick={onRefreshDiscover}
+                className="mt-4 min-h-[40px] px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer"
+              >
+                {discoverLoading ? 'Đang tải feed...' : 'Làm mới dữ liệu DexScreener'}
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="px-3.5 sm:px-5 py-2 border-b border-slate-800/70 bg-slate-950/40 text-[11px] text-slate-400">
+                Nhánh phụ độc lập với tường Meteora (0 credit Helius): bắt coin cũ (1–30 ngày) đang tăng tốc volume 5p/1h so với TB 24h. Coin có Boost trả phí dễ có bẫy xả ngược — luôn kiểm tra ví top và giữ SL chặt.
+              </div>
+
+              {/* Mobile Revival Cards */}
+              <div className="md:hidden divide-y divide-slate-800/70">
+                {filteredRevivals.map((item) => {
+                  const stage = revivalStageMeta(item.stage);
+                  const tags = formatDexTags(item);
+                  return (
+                    <div key={item.mint} className="p-3.5 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-slate-100 truncate">
+                              ${item.symbol}
+                            </span>
+                            <span className={`text-[11px] font-mono px-1.5 py-0.5 rounded border ${stage.badgeClass}`}>
+                              {stage.label}
+                            </span>
+                          </div>
+                          <div className="text-xs font-mono text-slate-400 mt-0.5">
+                            {shortAddr(item.mint)} · {fmtAgeMin(item.ageMin)} · {mainDexLabel(item.mainDex)}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono tabular-nums shrink-0">
+                          <div className="text-xs font-semibold text-slate-100">
+                            Điểm {item.score}
+                          </div>
+                          <div
+                            className={`text-[11px] ${
+                              item.gainSinceSeenPct > 0
+                                ? 'text-emerald-300'
+                                : item.gainSinceSeenPct < 0
+                                  ? 'text-rose-300'
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            Từ bắt {fmtPct(item.gainSinceSeenPct, true)}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-mono text-slate-300 tabular-nums">
+                        <span>{fmtUsd(item.mc)} / {fmtUsd(item.liqUsd)}</span>
+                        <span className="text-slate-600">·</span>
+                        <span className="text-emerald-300">
+                          Vol 5p {item.m5VsBaseline != null ? `x${item.m5VsBaseline.toFixed(1)}` : '—'} TB 24h
+                        </span>
+                        {item.hourlyExpansion != null && (
+                          <>
+                            <span className="text-slate-600">·</span>
+                            <span>1h x{item.hourlyExpansion.toFixed(1)}</span>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono text-slate-300 tabular-nums">
+                        <span>5p {fmtUsd(item.vol5m)} / 1h {fmtUsd(item.vol1h)} / 24h {fmtUsd(item.vol24h)}</span>
+                        <span className="text-slate-600">·</span>
+                        <span>B/S 5p {item.buys5m}/{item.sells5m}</span>
+                        <span className="text-slate-600">·</span>
+                        <span className={item.chg1h >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                          {fmtPct(item.chg5m, true)} / {fmtPct(item.chg1h, true)}
+                        </span>
+                      </div>
+
+                      {tags.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono">
+                          {tags.map((tag, idx) => (
+                            <span key={tag.text} className={tag.cls}>
+                              {idx > 0 ? `· ${tag.text}` : tag.text}
+                            </span>
+                          ))}
+                          {item.hasMeteoraWallDex && (
+                            <span className="text-emerald-400">· Có DLMM/CLMM</span>
+                          )}
+                        </div>
+                      )}
+
+                      {item.reasons.length > 0 && (
+                        <p className="text-xs text-slate-300 leading-relaxed">
+                          + {item.reasons.join(' · ')}
+                        </p>
+                      )}
+                      {item.warnings.length > 0 && (
+                        <p className="text-[11px] text-amber-300 leading-relaxed">
+                          ! {item.warnings.join(' · ')}
+                        </p>
+                      )}
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <a
+                          href={debotUrl(item.mint)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="min-h-[36px] inline-flex items-center gap-1.5 text-xs font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                        >
+                          <span>Mở debot.ai</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {fmtRelativeTime(item.firstSeenAt)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onInspectMint(item.mint)}
+                            className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-emerald-300 border border-emerald-500/40 rounded-md hover:border-emerald-400 cursor-pointer"
+                          >
+                            Phân tích CA
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Revival Table */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-800/80 text-xs text-slate-400">
+                      <th className="py-3 px-4 font-medium">Token</th>
+                      <th className="py-3 px-3 font-medium">Giai đoạn</th>
+                      <th className="py-3 px-3 font-medium text-right">Điểm</th>
+                      <th className="py-3 px-3 font-medium text-right">Gia tốc Vol</th>
+                      <th className="py-3 px-3 font-medium text-right">B/S 5p &amp; Giá</th>
+                      <th className="py-3 px-3 font-medium text-right">MC / LP</th>
+                      <th className="py-3 px-3 font-medium">Tín hiệu &amp; Cảnh báo</th>
+                      <th className="py-3 px-3 font-medium text-right">Từ lúc bắt</th>
+                      <th className="py-3 px-4 font-medium text-right">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 text-xs">
+                    {filteredRevivals.map((item) => {
+                      const stage = revivalStageMeta(item.stage);
+                      const tags = formatDexTags(item);
+                      return (
+                        <tr key={item.mint} className="hover:bg-slate-800/40 transition-colors">
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-slate-100">${item.symbol}</div>
+                            <div className="font-mono text-slate-400 mt-0.5">
+                              {shortAddr(item.mint)} · {fmtAgeMin(item.ageMin)}
+                            </div>
+                            <div className="text-[11px] text-slate-400 mt-0.5">{mainDexLabel(item.mainDex)}</div>
+                            {tags.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-x-1.5 text-[11px] font-mono mt-0.5">
+                                {tags.map((tag, idx) => (
+                                  <span key={tag.text} className={tag.cls}>
+                                    {idx > 0 ? `· ${tag.text}` : tag.text}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <a
+                              href={debotUrl(item.mint)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2 mt-0.5"
+                            >
+                              <span>Mở debot.ai</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <span className={`font-mono text-[11px] px-2 py-0.5 rounded border ${stage.badgeClass}`}>
+                              {stage.label}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-100 font-semibold tabular-nums">
+                            {item.score}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            <div className="text-emerald-300">
+                              5p {item.m5VsBaseline != null ? `x${item.m5VsBaseline.toFixed(1)}` : '—'}
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              1h {item.hourlyExpansion != null ? `x${item.hourlyExpansion.toFixed(1)}` : '—'}
+                              {item.m5Share1h != null ? ` · ${Math.round(item.m5Share1h * 100)}%` : ''}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            <div className="text-slate-200">{item.buys5m}/{item.sells5m}</div>
+                            <div className={`text-[11px] ${item.chg1h >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                              {fmtPct(item.chg5m, true)} / {fmtPct(item.chg1h, true)}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
+                            <div>{fmtUsd(item.mc)} / {fmtUsd(item.liqUsd)}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {fmtUsd(item.vol1h)}/1h · {fmtUsd(item.vol24h)}/24h
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 max-w-xs space-y-1">
+                            {item.reasons.length > 0 && (
+                              <div className="text-slate-300">+ {item.reasons.join(' · ')}</div>
+                            )}
+                            {item.warnings.length > 0 && (
+                              <div className="text-[11px] text-amber-300">! {item.warnings.join(' · ')}</div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            <div
+                              className={
+                                item.gainSinceSeenPct > 0
+                                  ? 'text-emerald-300 font-semibold'
+                                  : item.gainSinceSeenPct < 0
+                                    ? 'text-rose-300'
+                                    : 'text-slate-400'
+                              }
+                            >
+                              {fmtPct(item.gainSinceSeenPct, true)}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {fmtRelativeTime(item.firstSeenAt)}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => onInspectMint(item.mint)}
                               className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
                             >
                               Phân tích CA

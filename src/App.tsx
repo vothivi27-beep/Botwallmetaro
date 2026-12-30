@@ -424,6 +424,7 @@ export default function App() {
               <SignalsTable
                 signals={overview.signals}
                 gapSaved={overview.gapSaved ?? []}
+                revivals={overview.revivals ?? []}
                 recentEvaluations={overview.recentEvaluations ?? []}
                 discoverItems={discoverItems}
                 discoverLoading={discoverLoading}

@@ -179,3 +179,36 @@ export function assessMainFlow(m: {
     note: 'Thanh khoản còn hoạt động, cần theo dõi thêm nhịp mua 5p.',
   };
 }
+
+export function revivalStageMeta(stage: 'BASE' | 'EARLY' | 'MOMENTUM' | 'EXTENDED'): {
+  label: string;
+  textClass: string;
+  badgeClass: string;
+} {
+  switch (stage) {
+    case 'EARLY':
+      return {
+        label: 'Chớm bật',
+        textClass: 'text-emerald-300',
+        badgeClass: 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10',
+      };
+    case 'BASE':
+      return {
+        label: 'Đang tích lũy',
+        textClass: 'text-sky-300',
+        badgeClass: 'text-sky-300 border-sky-500/40 bg-sky-500/10',
+      };
+    case 'MOMENTUM':
+      return {
+        label: 'Đang chạy',
+        textClass: 'text-amber-300',
+        badgeClass: 'text-amber-300 border-amber-500/40 bg-amber-500/10',
+      };
+    default:
+      return {
+        label: 'Đã bay xa',
+        textClass: 'text-rose-300',
+        badgeClass: 'text-rose-300 border-rose-500/40 bg-rose-500/10',
+      };
+  }
+}

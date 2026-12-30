@@ -242,6 +242,45 @@ export interface CaptureStatsPayload {
   items: CaptureStatRecord[];
 }
 
+export type RevivalStage = 'BASE' | 'EARLY' | 'MOMENTUM' | 'EXTENDED';
+
+export interface RevivalCandidate extends DexPaidTags {
+  mint: string;
+  symbol: string;
+  poolAddress: string;
+  mainDex: string;
+  stage: RevivalStage;
+  score: number;
+  mc: number;
+  liqUsd: number;
+  priceUsd: number;
+  ageMin: number | null;
+  vol5m: number;
+  vol1h: number;
+  vol24h: number;
+  buys5m: number;
+  sells5m: number;
+  buys1h: number;
+  sells1h: number;
+  bs5m: number;
+  bs1h: number;
+  chg5m: number;
+  chg1h: number;
+  chg24h: number;
+  hourlyExpansion: number | null;
+  m5Share1h: number | null;
+  m5VsBaseline: number | null;
+  turnover1h: number | null;
+  hasMeteoraWallDex: boolean;
+  reasons: string[];
+  warnings: string[];
+  firstSeenAt: string;
+  firstPriceUsd: number;
+  peakPriceUsd: number;
+  gainSinceSeenPct: number;
+  updatedAt: string;
+}
+
 export interface OverviewResponse {
   ok: boolean;
   uptimeSec: number;
@@ -269,5 +308,6 @@ export interface OverviewResponse {
   events: WallEventRecord[];
   recentEvaluations?: RecentEvaluation[];
   gapSaved?: WallSignalRecord[];
+  revivals?: RevivalCandidate[];
   captureStats?: CaptureStatsPayload;
 }
