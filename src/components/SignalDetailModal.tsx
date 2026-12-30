@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Check, Copy, ExternalLink, X } from 'lucide-react';
 import type { WallSignalRecord } from '../types/wall';
-import { debotUrl, fmtAgeMin, fmtPrice, fmtRelativeTime, fmtUsd, shortAddr, statusMeta } from '../utils/format';
+import { debotUrl, debotWalletUrl, fmtAgeMin, fmtPrice, fmtRelativeTime, fmtUsd, shortAddr, statusMeta } from '../utils/format';
 import { BinWallChart } from './BinWallChart';
 
 interface SignalDetailModalProps {
@@ -18,6 +18,7 @@ export function SignalDetailModal({
   reloading = false,
 }: SignalDetailModalProps) {
   const [copiedMint, setCopiedMint] = useState(false);
+  const [copiedOwner, setCopiedOwner] = useState<string | null>(null);
 
   if (!signal) return null;
 
@@ -32,6 +33,16 @@ export function SignalDetailModal({
       await navigator.clipboard.writeText(signal.mint);
       setCopiedMint(true);
       setTimeout(() => setCopiedMint(false), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const copyOwner = async (owner: string) => {
+    try {
+      await navigator.clipboard.writeText(owner);
+      setCopiedOwner(owner);
+      setTimeout(() => setCopiedOwner((cur) => (cur === owner ? null : cur)), 1500);
     } catch {
       // ignore clipboard errors
     }
@@ -196,11 +207,61 @@ export function SignalDetailModal({
                   </dd>
                 </div>
               )}
-              <div className="flex justify-between">
-                <dt className="text-slate-400">Chủ position tường</dt>
-                <dd className="font-mono text-slate-200">
-                  {w?.owners ? `${w.owners.length} ví (${w.owners.map((o) => shortAddr(o.owner)).join(', ')})` : 'Chưa truy vết'}
-                </dd>
+              <div className="space-y-2 pt-0.5">
+                <div className="flex justify-between">
+                  <dt className="text-slate-400">Chủ position tường</dt>
+                  <dd className="font-mono text-slate-200">
+                    {w?.owners ? `${w.owners.length} ví` : 'Chưa truy vết'}
+                  </dd>
+                </div>
+                {w?.owners && w.owners.length > 0 && (
+                  <ul className="border border-slate-800/80 bg-slate-950/50 rounded-md divide-y divide-slate-800/70">
+                    {w.owners.map((o, idx) => (
+                      <li key={o.owner} className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+                        <div className="flex items-center gap-2 min-w-0 font-mono">
+                          <span className="text-slate-500 tabular-nums w-4 shrink-0">{idx + 1}.</span>
+                          <a
+                            href={debotWalletUrl(o.owner)}
+                            target="_blank"
+                            rel="noreferrer"
+                            title={o.owner}
+                            className="text-slate-200 hover:text-emerald-300 truncate transition-colors"
+                          >
+                            {shortAddr(o.owner)}
+                          </a>
+                          {o.positions > 1 && (
+                            <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                              ({o.positions} pos)
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => copyOwner(o.owner)}
+                            title="Copy địa chỉ ví"
+                            className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200 px-1.5 py-0.5 rounded border border-slate-800 hover:border-slate-700 cursor-pointer transition-colors"
+                          >
+                            {copiedOwner === o.owner ? (
+                              <Check className="w-3 h-3 text-emerald-400" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                          </button>
+                          <a
+                            href={debotWalletUrl(o.owner)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                          >
+                            <span>debot.ai</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </dl>
           </div>

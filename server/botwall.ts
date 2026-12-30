@@ -920,7 +920,7 @@ async function traceOwners(pool: any, idLo: number | null, idHi: number | null):
         cur.positions++;
         by.set(o, cur);
       }
-      return [...by.values()].slice(0, 5);
+      return [...by.values()].sort((a, b) => b.positions - a.positions).slice(0, 20);
     }
 
     if (pool.program?.account?.positionV2?.all) {
@@ -935,7 +935,7 @@ async function traceOwners(pool: any, idLo: number | null, idHi: number | null):
         cur.positions++;
         by.set(o, cur);
       }
-      return [...by.values()].slice(0, 5);
+      return [...by.values()].sort((a, b) => b.positions - a.positions).slice(0, 20);
     }
 
     return null;

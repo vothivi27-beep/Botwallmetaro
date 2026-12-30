@@ -76,6 +76,10 @@ export function debotUrl(mint: string): string {
   return `https://debot.ai/token/solana/${encodeURIComponent(mint)}`;
 }
 
+export function debotWalletUrl(owner: string): string {
+  return `https://debot.ai/address/solana/${encodeURIComponent(owner)}`;
+}
+
 export function fmtTimeRemaining(expiresAtIso: string | null | undefined): string {
   if (!expiresAtIso) return '3 ngày';
   const ms = Date.parse(expiresAtIso) - Date.now();
