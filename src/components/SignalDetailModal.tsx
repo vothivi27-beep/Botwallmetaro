@@ -210,8 +210,14 @@ export function SignalDetailModal({
               <div className="space-y-2 pt-0.5">
                 <div className="flex justify-between">
                   <dt className="text-slate-400">Chủ position tường</dt>
-                  <dd className="font-mono text-slate-200">
-                    {w?.owners ? `${w.owners.length} ví` : 'Chưa truy vết'}
+                  <dd className="font-mono text-slate-200 text-right">
+                    {w?.owners
+                      ? `${w.owners.length} ví`
+                      : w?.dexType === 'raydium-clmm'
+                        ? 'Chưa hỗ trợ (CLMM)'
+                        : onReevaluate
+                          ? 'Chưa truy vết (bấm Kiểm tra lại)'
+                          : 'Chưa truy vết'}
                   </dd>
                 </div>
                 {w?.owners && w.owners.length > 0 && (

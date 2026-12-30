@@ -348,6 +348,7 @@ const state = {
     { raw: bigint; decimals: number; mintAuthority: string | null; freezeAuthority: string | null; at: number }
   >(),
   poolCache: new Map<string, { pool: unknown; at: number }>(),
+  ownerCache: new Map<string, { owners: WallOwner[]; at: number }>(),
   dexTagCache: { at: 0, tags: new Map<string, DexPaidTags>() },
   dexTokenCache: new Map<string, DexTokenSnapshot>(),
   gtRawCache: { at: 0, throttled: false, pools: [] as ParsedGtPool[] },
@@ -649,6 +650,7 @@ function pruneState() {
   pruneMap(state.discoverRolling, 300, 4 * 3600000, (v) => v.seenAt);
   pruneMap(state.mintCache, 500, ENV_CFG.mintCacheMin * 60000, (v) => v.at);
   pruneMap(state.poolCache, 80, ENV_CFG.poolCacheMin * 60000, (v) => v.at);
+  pruneMap(state.ownerCache, 200, 20 * 60000, (v) => v.at);
   pruneMap(state.dexTokenCache, 300, 5 * 60000, (v) => v.at);
   pruneMap(state.gtFeedCache, 20, 15 * 60000, (v) => v.at);
   while (state.seenPools.size > 3000) {
@@ -885,7 +887,20 @@ export function computeWall(params: {
 
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function traceOwners(pool: any, idLo: number | null, idHi: number | null): Promise<WallOwner[] | null> {
+async function traceOwners(
+  pool: any,
+  idLo: number | null,
+  idHi: number | null,
+  { force = false } = {}
+): Promise<WallOwner[] | null> {
+  const poolKey = String(pool.pubkey?.toBase58 ? pool.pubkey.toBase58() : pool.pubkey || '');
+  const cacheKey = `${poolKey}:${idLo ?? ''}:${idHi ?? ''}`;
+  if (!force && poolKey) {
+    const cached = state.ownerCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 20 * 60000) {
+      return cached.owners;
+    }
+  }
   try {
     const by = new Map<string, WallOwner>();
     if (
@@ -895,7 +910,6 @@ async function traceOwners(pool: any, idLo: number | null, idHi: number | null):
       typeof DlmmPkg?.getPositionV2Decoder === 'function'
     ) {
       const programAddr = String(pool.programAddress || DlmmPkg.LB_CLMM_PROGRAM_ADDRESS || DLMM_PROGRAM);
-      const poolKey = String(pool.pubkey);
       const accs = (await Promise.race([
         dlmmRpc
           .getProgramAccounts(address(programAddr), {
@@ -920,7 +934,9 @@ async function traceOwners(pool: any, idLo: number | null, idHi: number | null):
         cur.positions++;
         by.set(o, cur);
       }
-      return [...by.values()].sort((a, b) => b.positions - a.positions).slice(0, 20);
+      const owners = [...by.values()].sort((a, b) => b.positions - a.positions).slice(0, 20);
+      if (poolKey) state.ownerCache.set(cacheKey, { owners, at: Date.now() });
+      return owners;
     }
 
     if (pool.program?.account?.positionV2?.all) {
@@ -935,7 +951,9 @@ async function traceOwners(pool: any, idLo: number | null, idHi: number | null):
         cur.positions++;
         by.set(o, cur);
       }
-      return [...by.values()].sort((a, b) => b.positions - a.positions).slice(0, 20);
+      const owners = [...by.values()].sort((a, b) => b.positions - a.positions).slice(0, 20);
+      if (poolKey) state.ownerCache.set(cacheKey, { owners, at: Date.now() });
+      return owners;
     }
 
     return null;
@@ -2060,15 +2078,26 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
   }
 
   let d = decide(market, best);
+  const shouldTraceOwners =
+    d.status === 'SIGNAL' ||
+    d.status === 'WATCH' ||
+    (best.gapPct != null && best.gapPct > 0) ||
+    force;
   if (
     best.dexType === 'meteora-dlmm' &&
-    (d.status === 'SIGNAL' || force) &&
+    shouldTraceOwners &&
     runtimeCfg.traceOwner &&
     !isThrottled() &&
     best._pool &&
     best.wallPct > 0
   ) {
-    best.owners = await traceOwners(best._pool, best.wallIdLo, best.wallIdHi);
+    best.owners = await traceOwners(best._pool, best.wallIdLo, best.wallIdHi, { force });
+    if (best.owners == null) {
+      const prevSaved = state.gapSaved.get(mint) || state.latest.get(mint);
+      if (prevSaved?.wall?.pool === best.pool && prevSaved.wall.owners?.length) {
+        best.owners = prevSaved.wall.owners;
+      }
+    }
     d = decide(market, best);
   }
   delete best._pool;
