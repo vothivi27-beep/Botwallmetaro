@@ -393,9 +393,9 @@ export function WatcherTimeline({
                           <span className="font-mono text-emerald-300 font-medium">{h.label}</span>
                           <span className="text-slate-500">vừa mua</span>
                           <span className="font-semibold text-slate-100">${h.symbol}</span>
-                          {h.solSpent != null && (
+                          {(h.spendLabel || h.solSpent != null) && (
                             <span className="font-mono text-slate-300">
-                              ({h.solSpent.toFixed(2)} SOL)
+                              ({h.spendLabel || `${h.solSpent!.toFixed(2)} SOL`})
                             </span>
                           )}
                         </div>

@@ -45,7 +45,7 @@ export function RevivalPanel({
   const [query, setQuery] = useState('');
 
   const counts = useMemo(() => {
-    const c = { ALL: revivals.length, EARLY: 0, BASE: 0, MOMENTUM: 0, EXTENDED: 0 };
+    const c = { ALL: revivals.length, EARLY: 0, BASE: 0, MOMENTUM: 0, EXTENDED: 0, DUMPING: 0 };
     for (const r of revivals) c[r.stage] += 1;
     return c;
   }, [revivals]);
@@ -96,6 +96,7 @@ export function RevivalPanel({
                 ['BASE', `Tích lũy (${counts.BASE})`],
                 ['MOMENTUM', `Đang chạy (${counts.MOMENTUM})`],
                 ['EXTENDED', `Bay xa (${counts.EXTENDED})`],
+                ['DUMPING', `Đang xả (${counts.DUMPING})`],
               ] as const
             ).map(([key, label]) => (
               <button

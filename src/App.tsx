@@ -65,7 +65,7 @@ export default function App() {
 
   const [scanning, setScanning] = useState(false);
   const [checkingWallets, setCheckingWallets] = useState(false);
-  const walletSyncedRef = useRef(false);
+  const walletSyncAttemptAtRef = useRef(0);
   const [inspectTargetMint, setInspectTargetMint] = useState<string>('');
   const [selectedSignal, setSelectedSignal] = useState<WallSignalRecord | null>(null);
   const [reloadingDetail, setReloadingDetail] = useState(false);
@@ -298,10 +298,9 @@ export default function App() {
 
   const locked = Boolean(overview?.integrations.authProtected && !overview.integrations.authenticated);
 
-  // Auto-restore smart wallets from browser localStorage after Render restart (0 Supabase writes)
+  // Auto-restore smart wallets from browser localStorage after Render restart (even without page reload)
   useEffect(() => {
-    if (!overview || locked || walletSyncedRef.current) return;
-    walletSyncedRef.current = true;
+    if (!overview || locked) return;
     const serverWallets = overview.smartWallets ?? [];
     if (serverWallets.length > 0) {
       writeSavedWallets(serverWallets.map((w) => ({ address: w.address, label: w.label })));
@@ -309,6 +308,9 @@ export default function App() {
     }
     const saved = readSavedWallets();
     if (saved.length === 0) return;
+    const now = Date.now();
+    if (now - walletSyncAttemptAtRef.current < 60_000) return;
+    walletSyncAttemptAtRef.current = now;
     void (async () => {
       for (const w of saved) {
         try {

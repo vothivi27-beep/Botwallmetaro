@@ -65,6 +65,8 @@ export function statusMeta(status: SignalStatus | string): {
       return { label: 'WALL_PULLED · Rút tường', textClass: 'text-rose-400' };
     case 'STOP_ZONE':
       return { label: 'STOP_ZONE · Chạm SL', textClass: 'text-rose-400' };
+    case 'TIME_STOP':
+      return { label: 'TIME_STOP · Mất đà', textClass: 'text-amber-300' };
     case 'EXPIRED':
       return { label: 'EXPIRED · Hết hạn', textClass: 'text-slate-400' };
     default:
@@ -180,7 +182,7 @@ export function assessMainFlow(m: {
   };
 }
 
-export function revivalStageMeta(stage: 'BASE' | 'EARLY' | 'MOMENTUM' | 'EXTENDED'): {
+export function revivalStageMeta(stage: 'BASE' | 'EARLY' | 'MOMENTUM' | 'EXTENDED' | 'DUMPING'): {
   label: string;
   textClass: string;
   badgeClass: string;
@@ -203,6 +205,12 @@ export function revivalStageMeta(stage: 'BASE' | 'EARLY' | 'MOMENTUM' | 'EXTENDE
         label: 'Đang chạy',
         textClass: 'text-amber-300',
         badgeClass: 'text-amber-300 border-amber-500/40 bg-amber-500/10',
+      };
+    case 'DUMPING':
+      return {
+        label: 'Đang xả',
+        textClass: 'text-rose-400',
+        badgeClass: 'text-rose-400 border-rose-500/45 bg-rose-500/15',
       };
     default:
       return {

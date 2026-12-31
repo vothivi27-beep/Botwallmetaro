@@ -47,6 +47,35 @@ function requireAuth(req: express.Request, res: express.Response, next: express.
   next();
 }
 
+const authAttempts = new Map<string, number[]>();
+const discoverRefreshAt = new Map<string, number>();
+
+function clientIpOf(req: express.Request): string {
+  return String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function allowAuthAttempt(ip: string, now = Date.now()): boolean {
+  const windowMs = 5 * 60 * 1000;
+  const maxAttempts = 10;
+  if (authAttempts.size > 500) authAttempts.clear();
+  const list = (authAttempts.get(ip) || []).filter((ts) => now - ts < windowMs);
+  if (list.length >= maxAttempts) {
+    authAttempts.set(ip, list);
+    return false;
+  }
+  list.push(now);
+  authAttempts.set(ip, list);
+  return true;
+}
+
+function allowForcedDiscoverRefresh(ip: string, now = Date.now()): boolean {
+  if (discoverRefreshAt.size > 500) discoverRefreshAt.clear();
+  const last = discoverRefreshAt.get(ip) || 0;
+  if (now - last < 15000) return false;
+  discoverRefreshAt.set(ip, now);
+  return true;
+}
+
 async function createApp() {
   const app = express();
   const httpServer = http.createServer(app);
@@ -84,6 +113,11 @@ async function createApp() {
   });
 
   app.post('/api/auth/verify', (req, res) => {
+    const ip = clientIpOf(req);
+    if (!allowAuthAttempt(ip)) {
+      res.status(429).json({ ok: false, error: 'Thử quá nhiều lần, vui lòng đợi vài phút.' });
+      return;
+    }
     const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
     if (!ENV_CFG.checkKey) {
       res.json({ ok: true, authProtected: false });
@@ -94,11 +128,13 @@ async function createApp() {
       res.status(401).json({ ok: false, error: 'Khóa CHECK_KEY không đúng.' });
       return;
     }
+    authAttempts.delete(ip);
     res.json({ ok: true, authProtected: true });
   });
 
   app.get('/api/discover', async (req, res) => {
-    const refresh = req.query.refresh === '1';
+    const wantRefresh = req.query.refresh === '1';
+    const refresh = wantRefresh && allowForcedDiscoverRefresh(clientIpOf(req));
     try {
       const items = await discoverLiveFeed(refresh);
       res.json({ items });

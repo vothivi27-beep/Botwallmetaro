@@ -5,6 +5,7 @@ export type SignalStatus =
   | 'WALL_EATEN'
   | 'WALL_PULLED'
   | 'STOP_ZONE'
+  | 'TIME_STOP'
   | 'EXPIRED';
 
 export interface DexPaidTags {
@@ -243,7 +244,7 @@ export interface CaptureStatsPayload {
   items: CaptureStatRecord[];
 }
 
-export type RevivalStage = 'BASE' | 'EARLY' | 'MOMENTUM' | 'EXTENDED';
+export type RevivalStage = 'BASE' | 'EARLY' | 'MOMENTUM' | 'EXTENDED' | 'DUMPING';
 export type BotVolumeLevel = 'ORGANIC' | 'MIXED' | 'BOT_LIKELY';
 
 export interface SmartWalletEntry {
@@ -262,6 +263,7 @@ export interface SmartWalletHit {
   symbol: string;
   tokenDelta: number;
   solSpent: number | null;
+  spendLabel?: string | null;
   signature: string;
   at: string;
 }

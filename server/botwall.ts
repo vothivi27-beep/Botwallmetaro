@@ -312,6 +312,7 @@ const utcMonth = () => new Date().toISOString().slice(0, 7);
 interface InternalWatchItem extends Omit<WatchItem, 'flags'> {
   flags: Set<string>;
   dexType?: 'meteora-dlmm' | 'raydium-clmm';
+  entryPriceUsd?: number;
 }
 
 interface DexTokenSnapshot {
@@ -412,6 +413,12 @@ function creditRatio(): number {
 export const isThrottled = (): boolean => creditRatio() >= 0.75;
 export const isBudgetExhausted = (): boolean => creditRatio() >= 1.0;
 
+const HELIUS_HIGH_COST_METHODS = new Set([
+  'getProgramAccounts',
+  'getSignaturesForAddress',
+  'getTransaction',
+]);
+
 function recordRpcCredits(payload: unknown) {
   rolloverCredits();
   let cost = 1;
@@ -422,9 +429,12 @@ function recordRpcCredits(payload: unknown) {
     callCount = items.length;
     cost = 0;
     for (const req of items) {
-      if ((req as { method?: string })?.method === 'getProgramAccounts') {
+      const method = (req as { method?: string })?.method || '';
+      if (method === 'getProgramAccounts') {
         cost += 10;
         gpaCount++;
+      } else if (HELIUS_HIGH_COST_METHODS.has(method)) {
+        cost += 10;
       } else {
         cost += 1;
       }
@@ -1404,6 +1414,23 @@ export function decide(
     add(5, wall.bidRatio != null && wall.bidRatio <= 0.05 ? 'pool 1 phía thuần' : 'tường bán áp đảo');
   }
   if (market.ageMin != null && market.ageMin >= 15 && market.ageMin <= 360) add(5, 'tuổi 15p–6h');
+  else if (market.ageMin == null) add(-4, 'không rõ tuổi pool');
+  const buys5m = market.buys5m ?? 0;
+  const sells5m = market.sells5m ?? 0;
+  const vol5m = market.vol5m ?? 0;
+  const tx5m = buys5m + sells5m;
+  if (tx5m > 0) {
+    const avgTradeUsd5m = vol5m > 0 ? vol5m / tx5m : 0;
+    const balanceRatio5m = Math.min(buys5m, sells5m) / Math.max(buys5m, sells5m, 1);
+    if (
+      (tx5m >= 6 && balanceRatio5m >= 0.78 && vol5m >= 500 && avgTradeUsd5m >= 120) ||
+      (tx5m >= 12 && Math.abs(market.chg5m) <= 2.5 && vol5m >= 1500)
+    ) {
+      add(-8, 'nghi vol bot / đảo nhanh');
+    } else if (tx5m >= 8 && balanceRatio5m >= 0.65 && Math.abs(market.chg5m) <= 4) {
+      add(-2, 'vol 5p 2 chiều giằng co');
+    }
+  }
   if (wall.authorities?.mintRevoked && wall.authorities?.freezeRevoked) add(3, 'đã revoke mint & freeze');
   else if (wall.authorities && !wall.authorities.mintRevoked) add(-10, 'còn quyền mintAuthority');
   if (market.dexPaid) add(2, 'Dex Paid (Update Social)');
@@ -2033,31 +2060,18 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
     if (!prev) {
       byAddr.set(p.address, p);
     } else {
+      // Keep vol/tx/chg atomically from the richer snapshot so buys/sells never mix across APIs
+      const curScore = prev.vol.h1 * 10 + prev.vol.m5 + prev.tx.m5.buys + prev.tx.m5.sells;
+      const nextScore = p.vol.h1 * 10 + p.vol.m5 + p.tx.m5.buys + p.tx.m5.sells;
+      const primary = nextScore > curScore ? p : prev;
+      const secondary = primary === p ? prev : p;
       byAddr.set(p.address, {
-        ...prev,
+        ...primary,
         dex: /clmm|dlmm/i.test(p.dex) ? p.dex : prev.dex,
-        liqUsd: Math.max(prev.liqUsd, p.liqUsd),
-        mc: Math.max(prev.mc, p.mc),
-        vol: {
-          m5: Math.max(prev.vol.m5, p.vol.m5),
-          h1: Math.max(prev.vol.h1, p.vol.h1),
-          h24: Math.max(prev.vol.h24, p.vol.h24),
-        },
-        tx: {
-          m5: {
-            buys: Math.max(prev.tx.m5.buys, p.tx.m5.buys),
-            sells: Math.max(prev.tx.m5.sells, p.tx.m5.sells),
-            buyers: Math.max(prev.tx.m5.buyers, p.tx.m5.buyers),
-            sellers: Math.max(prev.tx.m5.sellers, p.tx.m5.sellers),
-          },
-          h1: {
-            buys: Math.max(prev.tx.h1.buys, p.tx.h1.buys),
-            sells: Math.max(prev.tx.h1.sells, p.tx.h1.sells),
-            buyers: Math.max(prev.tx.h1.buyers, p.tx.h1.buyers),
-            sellers: Math.max(prev.tx.h1.sellers, p.tx.h1.sellers),
-          },
-        },
-        createdAt: prev.createdAt || p.createdAt,
+        liqUsd: primary.liqUsd > 0 ? primary.liqUsd : secondary.liqUsd,
+        mc: primary.mc > 0 ? primary.mc : secondary.mc,
+        priceUsd: primary.priceUsd > 0 ? primary.priceUsd : secondary.priceUsd,
+        createdAt: prev.createdAt && p.createdAt ? Math.min(prev.createdAt, p.createdAt) : prev.createdAt || p.createdAt,
       });
     }
   }
@@ -2796,9 +2810,9 @@ export function evaluateRevivalFromPool(
   const chg24h = p.chg.h24;
 
   if (chg5m <= -12 || chg1h <= -20) {
-    stage = 'EXTENDED';
-    timingPts = -12;
-    warnings.push('Đang xả mạnh — dễ là bẫy xả ngược');
+    stage = 'DUMPING';
+    timingPts = -14;
+    warnings.push('Đang xả mạnh — tránh bắt dao rơi');
   } else if (chg1h > 65 || chg24h >= 120) {
     stage = 'EXTENDED';
     timingPts = 2;
@@ -3084,7 +3098,14 @@ async function publish(r: WallSignalRecord) {
     return;
   }
   state.latest.set(r.mint, r);
-  if (r.market?.priceUsd && r.market.priceUsd > 0 && r.plan) {
+  try {
+    await saveSignal(r);
+  } catch (e: unknown) {
+    log('saveSignal lỗi:', (e as Error).message);
+  }
+  if (r.status !== 'SIGNAL' || !r.wall || !r.plan) return;
+
+  if (r.market?.priceUsd && r.market.priceUsd > 0) {
     openPaperTradeIfMissing({
       mint: r.mint,
       symbol: r.symbol,
@@ -3095,12 +3116,6 @@ async function publish(r: WallSignalRecord) {
       now: Date.now(),
     });
   }
-  try {
-    await saveSignal(r);
-  } catch (e: unknown) {
-    log('saveSignal lỗi:', (e as Error).message);
-  }
-  if (r.status !== 'SIGNAL' || !r.wall || !r.plan) return;
 
   const last = state.alerted.get(r.mint) || 0;
   if (Date.now() - last < ENV_CFG.alertCooldownMin * 60000) return;
@@ -3119,6 +3134,7 @@ async function publish(r: WallSignalRecord) {
     dexType: r.wall.dexType,
     since: Date.now(),
     entryPrice: r.wall.activePrice ?? 0,
+    entryPriceUsd: r.market?.priceUsd && r.market.priceUsd > 0 ? r.market.priceUsd : undefined,
     slPrice: r.plan.slPrice ?? 0,
     tpPct: r.plan.tpPct ?? 15,
     wallPct0: r.wall.wallPct,
@@ -3238,6 +3254,11 @@ async function checkWatchedItem([mint, it]: [string, InternalWatchItem]) {
     log(`watch ${it.symbol} lỗi: ${(e as Error).message}`);
     return;
   }
+  // Cập nhật giá USD theo tỉ lệ giá on-chain để paper-trade WALL_SIGNAL không bị kẹt khi token rời khỏi top feed
+  if (cur?.activePrice != null && cur.activePrice > 0 && it.entryPrice > 0 && it.entryPriceUsd && it.entryPriceUsd > 0) {
+    const livePriceUsd = it.entryPriceUsd * (cur.activePrice / it.entryPrice);
+    updatePaperTradesForMint(mint, livePriceUsd, now);
+  }
   if (!cur || cur.wallPct < it.wallPct0 * 0.5) {
     const rose =
       cur && cur.activePrice != null && cur.activePrice > it.entryPrice * (1 + (it.tpPct / 100) * 0.5);
@@ -3299,9 +3320,9 @@ async function checkWatchedItem([mint, it]: [string, InternalWatchItem]) {
     it.flags.add('TIME_STOP');
     await watchEvent(
       it,
-      'STOP_ZONE',
+      'TIME_STOP',
       { reason: 'momentum_fail', heldMin: Math.round(heldMin), price: cur.activePrice },
-      false,
+      true,
       `⏳ <b>$${esc(it.symbol)}</b>: đã giữ ${Math.round(heldMin)}p nhưng chưa bật quá +2% → mất đà, cân nhắc thoát sớm trước SL.`
     );
   }
@@ -3450,7 +3471,7 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
       ? [...state.revivalSaved.values()]
           .sort((a, b) => {
             const stageRank = (s: RevivalStage) =>
-              s === 'EARLY' ? 3 : s === 'BASE' ? 2 : s === 'MOMENTUM' ? 1 : 0;
+              s === 'EARLY' ? 3 : s === 'BASE' ? 2 : s === 'MOMENTUM' ? 1 : s === 'EXTENDED' ? 0 : -1;
             const aConf = hitsByMint.has(a.mint) ? 1 : 0;
             const bConf = hitsByMint.has(b.mint) ? 1 : 0;
             return (
@@ -3694,82 +3715,120 @@ export async function checkSmartWallets(force = false): Promise<{ checked: numbe
       if (!Array.isArray(sigs) || !sigs.length) continue;
 
       const freshSigs = sigs.filter((s) => !s.err && s.signature && !w.seenSigs.has(s.signature));
+      // Đánh dấu lỗi ngay đối với tx thất bại on-chain; tx hợp lệ chỉ lưu seenSigs SAU khi getTransaction thành công
       for (const s of sigs) {
-        if (s.signature) w.seenSigs.add(s.signature);
+        if (s.err && s.signature) w.seenSigs.add(s.signature);
+      }
+      // Lần đầu thêm ví: chỉ lấy 1 giao dịch mới nhất làm mốc, tránh spam đọc tx cũ
+      const toParse = isFirstSeed ? freshSigs.slice(0, 1) : freshSigs.slice(0, 2);
+      if (isFirstSeed) {
+        for (const s of freshSigs.slice(1)) {
+          if (s.signature) w.seenSigs.add(s.signature);
+        }
+      }
+
+      const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+      const USDT_MINT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
+      let lastTxErr: string | null = null;
+
+      for (const s of toParse) {
+        try {
+          const tx = (await rpcJsonRaw('getTransaction', [
+            s.signature,
+            { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1 },
+          ])) as {
+            blockTime?: number;
+            meta?: {
+              preBalances?: number[];
+              postBalances?: number[];
+              preTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number } }>;
+              postTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number } }>;
+            };
+            transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
+          } | null;
+          if (!tx?.meta) {
+            w.seenSigs.add(s.signature);
+            continue;
+          }
+
+          const preT = new Map<string, number>();
+          const postT = new Map<string, number>();
+          for (const b of tx.meta.preTokenBalances || []) {
+            if (b.owner === w.address && b.mint) {
+              preT.set(b.mint, (preT.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
+            }
+          }
+          for (const b of tx.meta.postTokenBalances || []) {
+            if (b.owner === w.address && b.mint) {
+              postT.set(b.mint, (postT.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
+            }
+          }
+          const keys = (tx.transaction?.message?.accountKeys || []).map((k) =>
+            typeof k === 'string' ? k : k.pubkey || ''
+          );
+          const idx = keys.indexOf(w.address);
+          const solDelta =
+            idx >= 0 && tx.meta.preBalances && tx.meta.postBalances
+              ? (tx.meta.postBalances[idx] - tx.meta.preBalances[idx]) / 1e9
+              : 0;
+          const wsolDelta = (postT.get(WSOL) || 0) - (preT.get(WSOL) || 0);
+          const totalSolDelta = solDelta + wsolDelta;
+          const usdcDelta = (postT.get(USDC_MINT) || 0) - (preT.get(USDC_MINT) || 0);
+          const usdtDelta = (postT.get(USDT_MINT) || 0) - (preT.get(USDT_MINT) || 0);
+
+          const solSpentAmt = totalSolDelta < -0.02 ? Math.round(Math.abs(totalSolDelta) * 1000) / 1000 : null;
+          const usdcSpentAmt = usdcDelta <= -5 ? Math.round(Math.abs(usdcDelta) * 100) / 100 : null;
+          const usdtSpentAmt = usdtDelta <= -5 ? Math.round(Math.abs(usdtDelta) * 100) / 100 : null;
+          const isRealBuy = solSpentAmt != null || usdcSpentAmt != null || usdtSpentAmt != null;
+          const spendLabel =
+            solSpentAmt != null
+              ? `${solSpentAmt} SOL`
+              : usdcSpentAmt != null
+                ? `${usdcSpentAmt} USDC`
+                : usdtSpentAmt != null
+                  ? `${usdtSpentAmt} USDT`
+                  : null;
+
+          // Chỉ ghi nhận khi ví thực chi SOL/USDC/USDT để loại bỏ airdrop & spam token rác
+          if (isRealBuy) {
+            for (const mint of new Set([...preT.keys(), ...postT.keys()])) {
+              if (STABLE_MINTS.has(mint)) continue;
+              const d = (postT.get(mint) || 0) - (preT.get(mint) || 0);
+              if (d <= 0) continue;
+              if (state.smartWalletHits.some((h) => h.signature === s.signature && h.mint === mint)) continue;
+
+              const knownSymbol =
+                state.revivalSaved.get(mint)?.symbol ||
+                state.gapSaved.get(mint)?.symbol ||
+                state.latest.get(mint)?.symbol ||
+                mint.slice(0, 6);
+              const atIso = new Date((s.blockTime || Math.floor(now / 1000)) * 1000).toISOString();
+              state.smartWalletHits.unshift({
+                wallet: w.address,
+                label: w.label,
+                mint,
+                symbol: knownSymbol,
+                tokenDelta: Math.round(d * 100) / 100,
+                solSpent: solSpentAmt,
+                spendLabel,
+                signature: s.signature,
+                at: atIso,
+              });
+              w.buyCount += 1;
+              newBuys += 1;
+            }
+          }
+          w.seenSigs.add(s.signature);
+        } catch (txErr: unknown) {
+          lastTxErr = (txErr as Error).message;
+        }
       }
       while (w.seenSigs.size > 60) {
         const first = w.seenSigs.values().next().value;
         if (!first) break;
         w.seenSigs.delete(first);
       }
-      // Lần đầu thêm ví: chỉ lấy 1 giao dịch mới nhất làm mốc, tránh spam đọc tx cũ
-      const toParse = isFirstSeed ? freshSigs.slice(0, 1) : freshSigs.slice(0, 2);
-
-      for (const s of toParse) {
-        const tx = (await rpcJsonRaw('getTransaction', [
-          s.signature,
-          { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1 },
-        ])) as {
-          blockTime?: number;
-          meta?: {
-            preBalances?: number[];
-            postBalances?: number[];
-            preTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number } }>;
-            postTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number } }>;
-          };
-          transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
-        } | null;
-        if (!tx?.meta) continue;
-
-        const preT = new Map<string, number>();
-        const postT = new Map<string, number>();
-        for (const b of tx.meta.preTokenBalances || []) {
-          if (b.owner === w.address && b.mint) {
-            preT.set(b.mint, (preT.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
-          }
-        }
-        for (const b of tx.meta.postTokenBalances || []) {
-          if (b.owner === w.address && b.mint) {
-            postT.set(b.mint, (postT.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
-          }
-        }
-        const keys = (tx.transaction?.message?.accountKeys || []).map((k) =>
-          typeof k === 'string' ? k : k.pubkey || ''
-        );
-        const idx = keys.indexOf(w.address);
-        const solDelta =
-          idx >= 0 && tx.meta.preBalances && tx.meta.postBalances
-            ? (tx.meta.postBalances[idx] - tx.meta.preBalances[idx]) / 1e9
-            : 0;
-        const wsolDelta = (postT.get(WSOL) || 0) - (preT.get(WSOL) || 0);
-        const totalSolDelta = solDelta + wsolDelta;
-
-        for (const mint of new Set([...preT.keys(), ...postT.keys()])) {
-          if (STABLE_MINTS.has(mint)) continue;
-          const d = (postT.get(mint) || 0) - (preT.get(mint) || 0);
-          if (d <= 0) continue; // chỉ ghi lệnh MUA
-          if (state.smartWalletHits.some((h) => h.signature === s.signature && h.mint === mint)) continue;
-
-          const knownSymbol =
-            state.revivalSaved.get(mint)?.symbol ||
-            state.gapSaved.get(mint)?.symbol ||
-            state.latest.get(mint)?.symbol ||
-            mint.slice(0, 6);
-          const atIso = new Date((s.blockTime || Math.floor(now / 1000)) * 1000).toISOString();
-          state.smartWalletHits.unshift({
-            wallet: w.address,
-            label: w.label,
-            mint,
-            symbol: knownSymbol,
-            tokenDelta: Math.round(d * 100) / 100,
-            solSpent: totalSolDelta < -0.005 ? Math.round(Math.abs(totalSolDelta) * 1000) / 1000 : null,
-            signature: s.signature,
-            at: atIso,
-          });
-          w.buyCount += 1;
-          newBuys += 1;
-        }
-      }
+      w.lastError = lastTxErr;
     } catch (e: unknown) {
       w.lastError = (e as Error).message;
     }
