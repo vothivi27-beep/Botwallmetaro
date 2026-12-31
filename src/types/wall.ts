@@ -330,12 +330,18 @@ export interface RevivalCandidate extends DexPaidTags {
   sells1h: number;
   bs5m: number;
   bs1h: number;
+  buyShare5m?: number | null;
+  buyers5m?: number | null;
+  sellers5m?: number | null;
   chg5m: number;
   chg1h: number;
   chg24h: number;
   hourlyExpansion: number | null;
   m5Share1h: number | null;
+  m5Vs1h?: number | null;
   m5VsBaseline: number | null;
+  vsm?: number | null;
+  rangeWidthPct?: number | null;
   turnover1h: number | null;
   botVolumeLevel?: BotVolumeLevel;
   avgTradeUsd5m?: number | null;

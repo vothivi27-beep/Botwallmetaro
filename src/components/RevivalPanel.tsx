@@ -73,7 +73,7 @@ export function RevivalPanel({
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-1 max-w-2xl">
-              Nhánh phụ độc lập với tường Meteora: bắt coin tuổi 1–30 ngày, LP ≥ $10K có CTO / Dex Paid / Boost hoặc gia tốc Vol 5p so với trung bình 24h. Tự cập nhật mỗi vòng quét nền (~2,5 phút/lần) trên nguồn DexScreener, GeckoTerminal, Meteora/Raydium.
+              Ưu tiên ~75% dòng tiền thật: gia tốc Vol 5p so với nhịp 1h &amp; trung vị RAM (VSM), tỉ lệ mua 5p (Buyer Dominance), số ví mua độc lập và độ nén nền giá; xúc tác trả phí chỉ chiếm tối đa 12đ. Tự cập nhật ~2,5 phút/lần, 0 credit Helius.
             </p>
           </div>
           <button
@@ -206,12 +206,34 @@ export function RevivalPanel({
                     })()}
                     <span className="text-slate-600">·</span>
                     <span className="text-emerald-300">
-                      Vol 5p {item.m5VsBaseline != null ? `x${item.m5VsBaseline.toFixed(1)}` : '—'} TB 24h
+                      {item.vsm != null
+                        ? `VSM x${item.vsm.toFixed(1)}`
+                        : item.m5Vs1h != null
+                          ? `5p/1h x${item.m5Vs1h.toFixed(1)}`
+                          : item.m5VsBaseline != null
+                            ? `5p x${item.m5VsBaseline.toFixed(1)} TB 24h`
+                            : '—'}
                     </span>
-                    {item.hourlyExpansion != null && (
+                    {item.buyShare5m != null && (
                       <>
                         <span className="text-slate-600">·</span>
-                        <span>1h x{item.hourlyExpansion.toFixed(1)}</span>
+                        <span
+                          className={
+                            item.buyShare5m >= 0.6
+                              ? 'text-emerald-300'
+                              : item.buyShare5m < 0.4
+                                ? 'text-rose-300'
+                                : 'text-slate-300'
+                          }
+                        >
+                          Mua {Math.round(item.buyShare5m * 100)}%
+                        </span>
+                      </>
+                    )}
+                    {item.rangeWidthPct != null && (
+                      <>
+                        <span className="text-slate-600">·</span>
+                        <span className="text-sky-300">Nền {item.rangeWidthPct.toFixed(1)}%</span>
                       </>
                     )}
                   </div>
@@ -232,7 +254,10 @@ export function RevivalPanel({
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono text-slate-300 tabular-nums">
                     <span>5p {fmtUsd(item.vol5m)} / 1h {fmtUsd(item.vol1h)} / 24h {fmtUsd(item.vol24h)}</span>
                     <span className="text-slate-600">·</span>
-                    <span>B/S 5p {item.buys5m}/{item.sells5m}</span>
+                    <span>
+                      B/S {item.buys5m}/{item.sells5m}
+                      {item.buyers5m != null ? ` (${item.buyers5m} ví mua)` : ''}
+                    </span>
                     <span className="text-slate-600">·</span>
                     <span className={item.chg1h >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
                       {fmtPct(item.chg5m, true)} / {fmtPct(item.chg1h, true)}
@@ -345,18 +370,38 @@ export function RevivalPanel({
                       </td>
                       <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                         <div className="text-emerald-300">
-                          5p {item.m5VsBaseline != null ? `x${item.m5VsBaseline.toFixed(1)}` : '—'}
+                          {item.m5Vs1h != null ? `5p/1h x${item.m5Vs1h.toFixed(1)}` : item.m5VsBaseline != null ? `5p x${item.m5VsBaseline.toFixed(1)}` : '—'}
                         </div>
                         <div className="text-[11px] text-slate-400">
-                          1h {item.hourlyExpansion != null ? `x${item.hourlyExpansion.toFixed(1)}` : '—'}
-                          {item.m5Share1h != null ? ` · ${Math.round(item.m5Share1h * 100)}%` : ''}
+                          {item.vsm != null ? `VSM x${item.vsm.toFixed(1)}` : `1h ${item.hourlyExpansion != null ? `x${item.hourlyExpansion.toFixed(1)}` : '—'}`}
+                          {item.rangeWidthPct != null ? ` · Nền ${item.rangeWidthPct.toFixed(1)}%` : ''}
                         </div>
                       </td>
                       <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                        <div className="text-slate-200">{item.buys5m}/{item.sells5m}</div>
+                        <div className="text-slate-200">
+                          {item.buys5m}/{item.sells5m}
+                          {item.buyShare5m != null && (
+                            <span
+                              className={`ml-1 ${
+                                item.buyShare5m >= 0.6
+                                  ? 'text-emerald-300'
+                                  : item.buyShare5m < 0.4
+                                    ? 'text-rose-300'
+                                    : 'text-slate-400'
+                              }`}
+                            >
+                              ({Math.round(item.buyShare5m * 100)}%)
+                            </span>
+                          )}
+                        </div>
                         <div className={`text-[11px] ${item.chg1h >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
                           {fmtPct(item.chg5m, true)} / {fmtPct(item.chg1h, true)}
                         </div>
+                        {item.buyers5m != null && (
+                          <div className="text-[11px] text-slate-500">
+                            {item.buyers5m} ví mua / {item.sellers5m ?? 0} bán
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
                         <div>{fmtUsd(item.mc)} / {fmtUsd(item.liqUsd)}</div>

@@ -352,6 +352,7 @@ const state = {
   latest: new Map<string, WallSignalRecord>(),
   gapSaved: new Map<string, WallSignalRecord>(),
   revivalSaved: new Map<string, RevivalCandidate>(),
+  revivalHistory: new Map<string, Array<{ at: number; priceUsd: number; vol5m: number }>>(),
   paperTrades: new Map<string, PaperTradeRecord>(),
   smartWallets: new Map<string, SmartWalletEntry & { seenSigs: Set<string>; lastCheckedMs: number }>(),
   smartWalletHits: [] as SmartWalletHit[],
@@ -672,6 +673,7 @@ function pruneState() {
   pruneMap(state.latest, 300, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
   pruneMap(state.gapSaved, 500, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
   pruneMap(state.revivalSaved, 80, 6 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
+  pruneMap(state.revivalHistory, 160, 6 * 3600000, (arr) => arr[arr.length - 1]?.at || 0);
   pruneMap(state.paperTrades, 200, 7 * 24 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
   state.smartWalletHits = state.smartWalletHits
     .filter((h) => Date.now() - (Date.parse(h.at) || 0) <= 12 * 3600000)
@@ -2622,6 +2624,26 @@ const REVIVAL_MIN_VOL_24H = 3000;
 const REVIVAL_MIN_VOL_1H = 500;
 const REVIVAL_MIN_TX_5M = 3;
 
+function recordRevivalHistory(mint: string, priceUsd: number, vol5m: number, now: number) {
+  if (!(priceUsd > 0) && !(vol5m > 0)) return [];
+  const cutoff = now - 6 * 3600000;
+  const list = (state.revivalHistory.get(mint) || []).filter((s) => s.at >= cutoff);
+  const last = list[list.length - 1];
+  if (!last || now - last.at >= 90_000) {
+    list.push({ at: now, priceUsd, vol5m });
+    while (list.length > 12) list.shift();
+    state.revivalHistory.set(mint, list);
+  }
+  return list;
+}
+
+function medianOf(nums: number[]): number | null {
+  const valid = nums.filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => a - b);
+  if (!valid.length) return null;
+  const mid = Math.floor(valid.length / 2);
+  return valid.length % 2 === 0 ? (valid[mid - 1] + valid[mid]) / 2 : valid[mid];
+}
+
 function recordRevivalsFromPools(
   extraPools: ParsedGtPool[],
   ds: { tags: Map<string, DexPaidTags>; pairsByMint: Map<string, DsPairRaw[]> },
@@ -2648,19 +2670,21 @@ function recordRevivalsFromPools(
     if (mainPool.priceUsd > 0) {
       updatePaperTradesForMint(mint, mainPool.priceUsd, now);
     }
+    const history = recordRevivalHistory(mint, mainPool.priceUsd, mainPool.vol.m5, now);
     const evalRevival = evaluateRevivalFromPool(
       mint,
       mainPool,
       ds.tags.get(mint),
       wallDexMints.has(mint),
       state.revivalSaved.get(mint),
-      now
+      now,
+      history
     );
     if (evalRevival) {
       state.revivalSaved.set(mint, evalRevival);
       if (
         evalRevival.stage === 'EARLY' &&
-        evalRevival.score >= 58 &&
+        evalRevival.score >= 60 &&
         evalRevival.botVolumeLevel !== 'BOT_LIKELY' &&
         evalRevival.priceUsd > 0
       ) {
@@ -2677,6 +2701,7 @@ function recordRevivalsFromPools(
     }
   }
   pruneMap(state.revivalSaved, 80, 6 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
+  pruneMap(state.revivalHistory, 160, 6 * 3600000, (arr) => arr[arr.length - 1]?.at || 0);
   pruneMap(state.paperTrades, 200, 7 * 24 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
 }
 
@@ -2686,7 +2711,8 @@ export function evaluateRevivalFromPool(
   tags: DexPaidTags | undefined,
   hasMeteoraWallDex: boolean,
   prev: RevivalCandidate | undefined,
-  now = Date.now()
+  now = Date.now(),
+  history: Array<{ at: number; priceUsd: number; vol5m: number }> = []
 ): RevivalCandidate | null {
   const ageMin = p.createdAt ? Math.max(0, (now - p.createdAt) / 60000) : null;
   if (ageMin == null || ageMin < REVIVAL_MIN_AGE_MIN || ageMin > REVIVAL_MAX_AGE_MIN) return null;
@@ -2700,15 +2726,36 @@ export function evaluateRevivalFromPool(
   const sells5m = p.tx.m5.sells;
   const buys1h = p.tx.h1.buys;
   const sells1h = p.tx.h1.sells;
-  if (buys5m + sells5m < REVIVAL_MIN_TX_5M) return null;
+  const tx5m = buys5m + sells5m;
+  if (tx5m < REVIVAL_MIN_TX_5M) return null;
+
+  // GeckoTerminal trả số ví mua/bán độc lập (DexScreener thường để 0)
+  const buyers5m = p.tx.m5.buyers > 0 ? p.tx.m5.buyers : null;
+  const sellers5m = p.tx.m5.sellers > 0 ? p.tx.m5.sellers : null;
 
   const avgHourlyVol = p.vol.h24 > 0 ? p.vol.h24 / 24 : 0;
   const hourlyExpansion = avgHourlyVol > 0 ? p.vol.h1 / avgHourlyVol : null;
   const m5Share1h = p.vol.h1 > 0 ? p.vol.m5 / p.vol.h1 : null;
+  const m5Vs1h = p.vol.h1 > 0 ? (p.vol.m5 * 12) / p.vol.h1 : null;
   const m5VsBaseline = avgHourlyVol > 0 ? (p.vol.m5 * 12) / avgHourlyVol : null;
   const turnover1h = p.liqUsd > 0 ? p.vol.h1 / p.liqUsd : null;
   const bs5m = sells5m > 0 ? Math.min(5, buys5m / sells5m) : buys5m > 0 ? 3 : 0;
   const bs1h = sells1h > 0 ? Math.min(5, buys1h / sells1h) : buys1h > 0 ? 3 : 0;
+  const buyShare5m = tx5m > 0 ? buys5m / tx5m : 0;
+
+  // Lịch sử nền trong RAM (0 credit, 0 Supabase): đo độ nén biên độ giá & VSM (Volume Spike Multiplier)
+  const validPrices = history.map((h) => h.priceUsd).filter((x) => x > 0);
+  let rangeWidthPct: number | null = null;
+  if (validPrices.length >= 3) {
+    const minP = Math.min(...validPrices);
+    const maxP = Math.max(...validPrices);
+    if (minP > 0) rangeWidthPct = ((maxP - minP) / minP) * 100;
+  }
+  const isCompressed = rangeWidthPct != null && rangeWidthPct <= 10;
+
+  const priorVols = history.length >= 4 ? history.slice(0, -1).map((h) => h.vol5m) : [];
+  const medVol5m = medianOf(priorVols);
+  const vsm = medVol5m != null && medVol5m > 0 ? p.vol.m5 / medVol5m : null;
 
   const dexPaid = Boolean(tags?.dexPaid);
   const dexAd = Boolean(tags?.dexAd);
@@ -2717,156 +2764,217 @@ export function evaluateRevivalFromPool(
   const boostAmount = tags?.boostAmount ?? 0;
   const hasCatalyst = dexPaid || dexAd || dexBar || dexCto || boostAmount > 0;
   const hasStrongSurge =
-    hourlyExpansion != null && m5VsBaseline != null && hourlyExpansion >= 1.5 && m5VsBaseline >= 2.2;
+    (m5Vs1h != null && m5Vs1h >= 1.8) ||
+    (vsm != null && vsm >= 2.2) ||
+    (hourlyExpansion != null && m5VsBaseline != null && hourlyExpansion >= 1.5 && m5VsBaseline >= 2.5);
 
   if (!hasCatalyst && !hasStrongSurge) return null;
 
   const reasons: string[] = [];
   const warnings: string[] = [];
 
-  // 1) Điểm chất xúc tác (tối đa 28)
-  let catalystPts = 0;
-  if (dexCto) {
-    catalystPts += 12;
-    reasons.push('CTO cộng đồng tiếp quản');
-  }
-  if (boostAmount > 0) {
-    catalystPts += boostAmount >= 50 ? 14 : boostAmount >= 10 ? 11 : 8;
-    reasons.push(`Dex Boost x${boostAmount}`);
-  }
-  if (dexPaid) {
-    catalystPts += 8;
-    reasons.push('Dex Paid');
-  } else if (dexAd || dexBar) {
-    catalystPts += 6;
-    reasons.push(dexBar ? 'Dex Bar' : 'Dex AD');
-  }
-  catalystPts = Math.min(28, catalystPts);
-
-  // 2) Gia tốc volume đa khung thời gian (tối đa 38): m5 vs avgHourly & h1 vs avgHourly
+  // 1) Gia tốc Volume thực (tối đa 36đ) — ưu tiên m5 vs 1h gần nhất & VSM so với trung vị RAM
   let velocityPts = 0;
-  if (m5VsBaseline != null) {
-    if (m5VsBaseline >= 5) {
-      velocityPts += 22;
-      reasons.push(`Tốc độ Vol 5p x${m5VsBaseline.toFixed(1)} TB 24h`);
-    } else if (m5VsBaseline >= 3) {
-      velocityPts += 18;
-      reasons.push(`Tốc độ Vol 5p x${m5VsBaseline.toFixed(1)} TB 24h`);
-    } else if (m5VsBaseline >= 2.2) {
-      velocityPts += 14;
-      reasons.push(`Tốc độ Vol 5p x${m5VsBaseline.toFixed(1)} TB 24h`);
-    } else if (m5VsBaseline >= 1.5) {
+  if (m5Vs1h != null) {
+    if (m5Vs1h >= 3.0) {
+      velocityPts += 16;
+      reasons.push(`Vol 5p nổ x${m5Vs1h.toFixed(1)} nhịp 1h`);
+    } else if (m5Vs1h >= 2.2) {
+      velocityPts += 13;
+      reasons.push(`Vol 5p x${m5Vs1h.toFixed(1)} nhịp 1h`);
+    } else if (m5Vs1h >= 1.8) {
+      velocityPts += 10;
+      reasons.push(`Vol 5p x${m5Vs1h.toFixed(1)} nhịp 1h`);
+    } else if (m5Vs1h >= 1.3) {
+      velocityPts += 5;
+    }
+  }
+  if (vsm != null) {
+    if (vsm >= 4.0) {
+      velocityPts += 12;
+      reasons.push(`VSM x${vsm.toFixed(1)} trung vị nền`);
+    } else if (vsm >= 2.5) {
       velocityPts += 9;
-      reasons.push(`Vol 5p nhích x${m5VsBaseline.toFixed(1)} TB 24h`);
+      reasons.push(`VSM x${vsm.toFixed(1)} trung vị nền`);
+    } else if (vsm >= 1.8) {
+      velocityPts += 6;
+      reasons.push(`VSM x${vsm.toFixed(1)} trung vị nền`);
+    }
+  } else if (m5VsBaseline != null) {
+    if (m5VsBaseline >= 4.0) {
+      velocityPts += 10;
+      reasons.push(`Vol 5p x${m5VsBaseline.toFixed(1)} TB 24h`);
+    } else if (m5VsBaseline >= 2.5) {
+      velocityPts += 7;
+      reasons.push(`Vol 5p x${m5VsBaseline.toFixed(1)} TB 24h`);
+    } else if (m5VsBaseline >= 1.8) {
+      velocityPts += 4;
     }
   }
   if (hourlyExpansion != null) {
-    if (hourlyExpansion >= 3) {
-      velocityPts += 10;
-      reasons.push(`Vol 1h x${hourlyExpansion.toFixed(1)} TB 24h`);
-    } else if (hourlyExpansion >= 2) {
+    if (hourlyExpansion >= 2.5) {
       velocityPts += 8;
       reasons.push(`Vol 1h x${hourlyExpansion.toFixed(1)} TB 24h`);
-    } else if (hourlyExpansion >= 1.4) {
+    } else if (hourlyExpansion >= 1.8) {
       velocityPts += 5;
       reasons.push(`Vol 1h x${hourlyExpansion.toFixed(1)} TB 24h`);
+    } else if (hourlyExpansion >= 1.3) {
+      velocityPts += 3;
     }
   }
-  if (m5Share1h != null) {
-    if (m5Share1h >= 0.25) {
-      velocityPts += 6;
-      reasons.push(`5p chiếm ${Math.round(m5Share1h * 100)}% Vol 1h`);
-    } else if (m5Share1h >= 0.16) {
-      velocityPts += 4;
-      reasons.push(`5p chiếm ${Math.round(m5Share1h * 100)}% Vol 1h`);
-    } else if (m5Share1h >= 0.12) {
-      velocityPts += 2;
-    }
-  }
-  velocityPts = Math.min(38, velocityPts);
+  velocityPts = Math.min(36, velocityPts);
 
-  // 3) Áp lực mua thực thời (ưu tiên 5p tránh B/S 1h cũ kéo tụt, tối đa 18)
+  // 2) Áp lực mua thực & độ rộng ví (tối đa 28đ)
   let buyPts = 0;
-  if (bs5m >= 1.5 && buys5m >= 4) {
-    buyPts += 12;
-    reasons.push(`Mua/Bán 5p khỏe (${buys5m}/${sells5m})`);
-  } else if (bs5m >= 1.1) {
-    buyPts += 8;
-    reasons.push(`Mua/Bán 5p dương (${buys5m}/${sells5m})`);
-  } else if (bs5m >= 0.85) {
+  if (buyShare5m >= 0.72 && buys5m >= 6) {
+    buyPts += 18;
+    reasons.push(`Áp lực mua 5p mạnh (${Math.round(buyShare5m * 100)}%)`);
+  } else if (buyShare5m >= 0.65 && buys5m >= 5) {
+    buyPts += 14;
+    reasons.push(`Mua 5p áp đảo (${Math.round(buyShare5m * 100)}%)`);
+  } else if (buyShare5m >= 0.60 && buys5m >= 4) {
+    buyPts += 10;
+    reasons.push(`Mua 5p chiếm ưu thế (${Math.round(buyShare5m * 100)}%)`);
+  } else if (buyShare5m >= 0.52) {
     buyPts += 4;
-  } else if (sells5m >= 4) {
-    warnings.push(`Bán 5p áp đảo mua (${buys5m}/${sells5m})`);
+  } else if (sells5m >= 4 && buyShare5m < 0.42) {
+    warnings.push(`Bán 5p chiếm ưu thế (${buys5m}/${sells5m})`);
   }
-  if (bs1h >= 1.2) buyPts += 4;
-  else if (bs1h >= 0.9) buyPts += 2;
-  buyPts = Math.min(18, buyPts);
 
-  // 4) Giai đoạn phá nền & chống mua đuổi (tối đa 16)
+  if (buyers5m != null) {
+    const sCnt = sellers5m ?? 0;
+    if (buys5m >= 6 && buyers5m <= Math.max(2, buys5m * 0.35)) {
+      buyPts -= 10;
+      warnings.push(`Nghi 1–2 ví chia lệnh (${buyers5m} ví / ${buys5m} lệnh mua)`);
+    } else if (buyers5m >= 6 && buyers5m > sCnt * 1.3) {
+      buyPts += 10;
+      reasons.push(`${buyers5m} ví mua độc lập`);
+    } else if (buyers5m >= 4 && buyers5m >= sCnt) {
+      buyPts += 5;
+      reasons.push(`${buyers5m} ví mua / ${sCnt} bán`);
+    }
+  } else if (bs1h >= 1.25) {
+    buyPts += 4;
+  } else if (bs1h >= 1.0) {
+    buyPts += 2;
+  }
+  buyPts = Math.max(-10, Math.min(28, buyPts));
+
+  // 3) Cấu trúc giá & phân giai đoạn chuẩn thực chiến (tối đa 22đ)
   let stage: RevivalStage = 'BASE';
   let timingPts = 0;
   const chg5m = p.chg.m5;
   const chg1h = p.chg.h1;
   const chg24h = p.chg.h24;
+  const hasRealVolSpike = (m5Vs1h ?? 0) >= 1.8 || (vsm ?? 0) >= 2.2 || (m5VsBaseline ?? 0) >= 2.8;
 
-  if (chg5m <= -12 || chg1h <= -20) {
+  if (chg5m <= -8 || chg1h <= -18 || (tx5m >= 6 && buyShare5m < 0.35)) {
     stage = 'DUMPING';
-    timingPts = -14;
-    warnings.push('Đang xả mạnh — tránh bắt dao rơi');
-  } else if (chg1h > 65 || chg24h >= 120) {
+    timingPts = -18;
+    warnings.push('Đang xả / lực bán áp đảo — tránh bắt dao rơi');
+  } else if (chg1h > 75 || chg24h >= 150 || chg5m > 25) {
     stage = 'EXTENDED';
-    timingPts = 2;
-    warnings.push('Giá đã bay xa khỏi nền — rủi ro mua đuổi cao');
-  } else if (chg1h > 30) {
-    stage = 'MOMENTUM';
-    timingPts = 9;
-    warnings.push('Đã tăng mạnh trong 1h — cân nhắc chờ nhịp chỉnh');
-  } else if (chg5m > 0 && chg1h >= -2 && chg1h <= 30) {
+    timingPts = 0;
+    warnings.push('Giá dựng đứng quá nóng — rủi ro xả ngược cao');
+  } else if (
+    chg5m >= 2 &&
+    chg5m <= 18 &&
+    chg1h >= 1 &&
+    chg1h <= 28 &&
+    buyShare5m >= 0.60 &&
+    buys5m >= 5 &&
+    hasRealVolSpike
+  ) {
     stage = 'EARLY';
-    timingPts = 16;
-    reasons.push('Giá mới chớm bật khỏi nền');
+    timingPts = 22;
+    reasons.push(
+      isCompressed && rangeWidthPct != null
+        ? `Chớm bật từ nền nén hẹp (${rangeWidthPct.toFixed(1)}%)`
+        : 'Chớm bật đủ giá + vol + lực mua thật'
+    );
+  } else if ((chg1h > 28 && chg1h <= 75) || (chg5m > 18 && chg5m <= 25)) {
+    stage = 'MOMENTUM';
+    if (chg5m <= -4) {
+      timingPts = 3;
+      warnings.push('Nhịp tăng đang chỉnh/hụt hơi 5p — không mua đuổi');
+    } else {
+      timingPts = 10;
+      warnings.push('Đã vào sóng tăng — cân nhắc chờ nhịp chỉnh');
+    }
   } else {
     stage = 'BASE';
-    timingPts = hasCatalyst && (m5VsBaseline ?? 0) >= 1.4 ? 10 : 5;
-    if (hasCatalyst) reasons.push('Còn nằm sát nền tích lũy');
+    const tightBase = isCompressed || (Math.abs(chg1h) <= 12 && Math.abs(chg5m) <= 5);
+    if (tightBase && buyShare5m >= 0.48) {
+      timingPts = 14;
+      reasons.push(
+        rangeWidthPct != null
+          ? `Nền giá nén hẹp (${rangeWidthPct.toFixed(1)}%)`
+          : 'Đang giữ nền đi ngang ổn định'
+      );
+    } else {
+      timingPts = 6;
+      if (chg5m <= -4 && chg1h > 0) {
+        warnings.push('Đang chỉnh 5p sau nhịp tăng 1h');
+      }
+    }
   }
 
-  // Cảnh báo thực chiến cho kèo hồi sinh + phát hiện vol bot/đảo nhanh (#2)
-  const tx5m = buys5m + sells5m;
+  // 4) Chất xúc tác / chú ý thị trường (tối đa CHỈ 12đ — không lấn át dòng tiền thật!)
+  let catalystPts = 0;
+  if (dexCto) {
+    catalystPts += 6;
+    reasons.push('CTO tiếp quản');
+  }
+  if (dexPaid) {
+    catalystPts += 4;
+    reasons.push('Dex Paid');
+  } else if (dexAd || dexBar) {
+    catalystPts += 3;
+    reasons.push(dexBar ? 'Dex Bar' : 'Dex AD');
+  }
+  if (boostAmount > 0) {
+    catalystPts += 4;
+    reasons.push(`Dex Boost x${boostAmount}`);
+  }
+  if (hasMeteoraWallDex) {
+    catalystPts += 2;
+    reasons.push('Có pool phụ Meteora/CLMM');
+  }
+  catalystPts = Math.min(12, catalystPts);
+
+  // 5) Lọc chống Wash Bot & bất thường Vol/LP
   const avgTradeUsd5m = tx5m > 0 && p.vol.m5 > 0 ? p.vol.m5 / tx5m : null;
   const balanceRatio5m = tx5m > 0 ? Math.min(buys5m, sells5m) / Math.max(buys5m, sells5m, 1) : 0;
   let botVolumeLevel: BotVolumeLevel = 'ORGANIC';
-  let botPenalty = 0;
+  let penaltyPts = 0;
   if (
     (tx5m >= 6 && balanceRatio5m >= 0.78 && p.vol.m5 >= 500 && avgTradeUsd5m != null && avgTradeUsd5m >= 120) ||
     (tx5m >= 12 && Math.abs(chg5m) <= 2.5 && p.vol.m5 >= 1500)
   ) {
     botVolumeLevel = 'BOT_LIKELY';
-    botPenalty = -8;
+    penaltyPts -= 12;
     warnings.push('Nghi vol bot / đảo nhanh (mua/bán 5p gần cân bằng)');
   } else if (tx5m >= 8 && balanceRatio5m >= 0.65 && Math.abs(chg5m) <= 4) {
     botVolumeLevel = 'MIXED';
-    botPenalty = -2;
+    penaltyPts -= 3;
   }
 
+  if (turnover1h != null && turnover1h > 8 && Math.abs(chg1h) <= 6) {
+    penaltyPts -= 10;
+    warnings.push(`Vol/LP 1h quá cao (${turnover1h.toFixed(1)}x) nhưng giá đứng yên — nghi wash`);
+  }
   if (boostAmount >= 10 && !dexCto) {
     warnings.push('Có Boost trả phí — soi ví top kẻo bị xả ngược');
   }
   if (p.liqUsd > 0 && p.mc / p.liqUsd > 12) {
     warnings.push(`MC/LP cao (${(p.mc / p.liqUsd).toFixed(1)}x) — trượt giá lớn`);
   }
-  if (hasMeteoraWallDex) {
-    reasons.push('Có pool phụ Meteora/CLMM');
-  }
 
   const score = Math.max(
     0,
-    Math.min(100, Math.round(catalystPts + velocityPts + buyPts + timingPts + botPenalty))
+    Math.min(100, Math.round(velocityPts + buyPts + timingPts + catalystPts + penaltyPts))
   );
-  const activeVelocity = (m5VsBaseline ?? 0) >= 1.5 || (hourlyExpansion ?? 0) >= 1.4;
-  if (score < 42 || (!activeVelocity && !(hasCatalyst && stage === 'EARLY'))) {
-    return null;
-  }
+  if (score < 45) return null;
 
   const nowIso = new Date(now).toISOString();
   const priceUsd = p.priceUsd > 0 ? p.priceUsd : prev?.priceUsd ?? 0;
@@ -2896,12 +3004,18 @@ export function evaluateRevivalFromPool(
     sells1h,
     bs5m: sig(bs5m, 3) ?? 0,
     bs1h: sig(bs1h, 3) ?? 0,
+    buyShare5m: sig(buyShare5m, 3),
+    buyers5m,
+    sellers5m,
     chg5m,
     chg1h,
     chg24h,
     hourlyExpansion: hourlyExpansion != null ? sig(hourlyExpansion, 3) : null,
     m5Share1h: m5Share1h != null ? sig(m5Share1h, 3) : null,
+    m5Vs1h: m5Vs1h != null ? sig(m5Vs1h, 3) : null,
     m5VsBaseline: m5VsBaseline != null ? sig(m5VsBaseline, 3) : null,
+    vsm: vsm != null ? sig(vsm, 3) : null,
+    rangeWidthPct: rangeWidthPct != null ? sig(rangeWidthPct, 3) : null,
     turnover1h: turnover1h != null ? sig(turnover1h, 3) : null,
     botVolumeLevel,
     avgTradeUsd5m: avgTradeUsd5m != null ? Math.round(avgTradeUsd5m) : null,
