@@ -3708,7 +3708,7 @@ export async function checkSmartWallets(force = false): Promise<{ checked: numbe
       for (const s of toParse) {
         const tx = (await rpcJsonRaw('getTransaction', [
           s.signature,
-          { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 },
+          { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1 },
         ])) as {
           blockTime?: number;
           meta?: {
