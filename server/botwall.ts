@@ -9,17 +9,24 @@ import {
 } from '@solana/kit';
 import type {
   BinBucket,
+  BotVolumeLevel,
   CaptureStatRecord,
   CaptureStatsPayload,
   DexPaidTags,
   DiscoverCandidate,
   MarketMetrics,
   OverviewResponse,
+  PaperBucketStats,
+  PaperSummary,
+  PaperTradeRecord,
+  PaperTradeSource,
   RecentEvaluation,
   RevivalCandidate,
   RevivalStage,
   RuntimeFilterConfig,
   SignalStatus,
+  SmartWalletEntry,
+  SmartWalletHit,
   TradePlan,
   WallAnalysis,
   WallEventRecord,
@@ -344,6 +351,10 @@ const state = {
   latest: new Map<string, WallSignalRecord>(),
   gapSaved: new Map<string, WallSignalRecord>(),
   revivalSaved: new Map<string, RevivalCandidate>(),
+  paperTrades: new Map<string, PaperTradeRecord>(),
+  smartWallets: new Map<string, SmartWalletEntry & { seenSigs: Set<string>; lastCheckedMs: number }>(),
+  smartWalletHits: [] as SmartWalletHit[],
+  smartWalletsLastScan: null as string | null,
   captureStats: new Map<string, CaptureStatInternal>(),
   events: [] as WallEventRecord[],
   recentEvaluations: [] as RecentEvaluation[],
@@ -651,6 +662,10 @@ function pruneState() {
   pruneMap(state.latest, 300, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
   pruneMap(state.gapSaved, 500, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
   pruneMap(state.revivalSaved, 80, 6 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
+  pruneMap(state.paperTrades, 200, 7 * 24 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
+  state.smartWalletHits = state.smartWalletHits
+    .filter((h) => Date.now() - (Date.parse(h.at) || 0) <= 12 * 3600000)
+    .slice(0, 40);
   pruneMap(state.captureStats, 600, CAPTURE_STATS_TTL_MS, (v) => v.lastAt);
   pruneMap(state.discoverRolling, 300, 4 * 3600000, (v) => v.seenAt);
   pruneMap(state.mintCache, 500, ENV_CFG.mintCacheMin * 60000, (v) => v.at);
@@ -2616,6 +2631,9 @@ function recordRevivalsFromPools(
     for (const raw of pairs) track(dsPairToPool(raw));
   }
   for (const [mint, mainPool] of bestPoolByMint) {
+    if (mainPool.priceUsd > 0) {
+      updatePaperTradesForMint(mint, mainPool.priceUsd, now);
+    }
     const evalRevival = evaluateRevivalFromPool(
       mint,
       mainPool,
@@ -2626,9 +2644,26 @@ function recordRevivalsFromPools(
     );
     if (evalRevival) {
       state.revivalSaved.set(mint, evalRevival);
+      if (
+        evalRevival.stage === 'EARLY' &&
+        evalRevival.score >= 58 &&
+        evalRevival.botVolumeLevel !== 'BOT_LIKELY' &&
+        evalRevival.priceUsd > 0
+      ) {
+        openPaperTradeIfMissing({
+          mint: evalRevival.mint,
+          symbol: evalRevival.symbol,
+          source: 'REVIVAL_EARLY',
+          entryPriceUsd: evalRevival.priceUsd,
+          tpPct: 35,
+          slPct: 12,
+          now,
+        });
+      }
     }
   }
   pruneMap(state.revivalSaved, 80, 6 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
+  pruneMap(state.paperTrades, 200, 7 * 24 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
 }
 
 export function evaluateRevivalFromPool(
@@ -2782,7 +2817,24 @@ export function evaluateRevivalFromPool(
     if (hasCatalyst) reasons.push('Còn nằm sát nền tích lũy');
   }
 
-  // Cảnh báo thực chiến cho kèo hồi sinh
+  // Cảnh báo thực chiến cho kèo hồi sinh + phát hiện vol bot/đảo nhanh (#2)
+  const tx5m = buys5m + sells5m;
+  const avgTradeUsd5m = tx5m > 0 && p.vol.m5 > 0 ? p.vol.m5 / tx5m : null;
+  const balanceRatio5m = tx5m > 0 ? Math.min(buys5m, sells5m) / Math.max(buys5m, sells5m, 1) : 0;
+  let botVolumeLevel: BotVolumeLevel = 'ORGANIC';
+  let botPenalty = 0;
+  if (
+    (tx5m >= 6 && balanceRatio5m >= 0.78 && p.vol.m5 >= 500 && avgTradeUsd5m != null && avgTradeUsd5m >= 120) ||
+    (tx5m >= 12 && Math.abs(chg5m) <= 2.5 && p.vol.m5 >= 1500)
+  ) {
+    botVolumeLevel = 'BOT_LIKELY';
+    botPenalty = -8;
+    warnings.push('Nghi vol bot / đảo nhanh (mua/bán 5p gần cân bằng)');
+  } else if (tx5m >= 8 && balanceRatio5m >= 0.65 && Math.abs(chg5m) <= 4) {
+    botVolumeLevel = 'MIXED';
+    botPenalty = -2;
+  }
+
   if (boostAmount >= 10 && !dexCto) {
     warnings.push('Có Boost trả phí — soi ví top kẻo bị xả ngược');
   }
@@ -2793,7 +2845,10 @@ export function evaluateRevivalFromPool(
     reasons.push('Có pool phụ Meteora/CLMM');
   }
 
-  const score = Math.max(0, Math.min(100, Math.round(catalystPts + velocityPts + buyPts + timingPts)));
+  const score = Math.max(
+    0,
+    Math.min(100, Math.round(catalystPts + velocityPts + buyPts + timingPts + botPenalty))
+  );
   const activeVelocity = (m5VsBaseline ?? 0) >= 1.5 || (hourlyExpansion ?? 0) >= 1.4;
   if (score < 42 || (!activeVelocity && !(hasCatalyst && stage === 'EARLY'))) {
     return null;
@@ -2834,6 +2889,8 @@ export function evaluateRevivalFromPool(
     m5Share1h: m5Share1h != null ? sig(m5Share1h, 3) : null,
     m5VsBaseline: m5VsBaseline != null ? sig(m5VsBaseline, 3) : null,
     turnover1h: turnover1h != null ? sig(turnover1h, 3) : null,
+    botVolumeLevel,
+    avgTradeUsd5m: avgTradeUsd5m != null ? Math.round(avgTradeUsd5m) : null,
     hasMeteoraWallDex,
     dexPaid,
     dexAd,
@@ -3027,6 +3084,17 @@ async function publish(r: WallSignalRecord) {
     return;
   }
   state.latest.set(r.mint, r);
+  if (r.market?.priceUsd && r.market.priceUsd > 0 && r.plan) {
+    openPaperTradeIfMissing({
+      mint: r.mint,
+      symbol: r.symbol,
+      source: 'WALL_SIGNAL',
+      entryPriceUsd: r.market.priceUsd,
+      tpPct: r.plan.tpPct ?? 30,
+      slPct: r.plan.slPct || runtimeCfg.slPct || 12,
+      now: Date.now(),
+    });
+  }
   try {
     await saveSignal(r);
   } catch (e: unknown) {
@@ -3218,6 +3286,25 @@ async function checkWatchedItem([mint, it]: [string, InternalWatchItem]) {
       `🎯 <b>$${esc(it.symbol)}</b>: giá cách mép tường chỉ ${cur.gapPct.toFixed(1)}% → vùng chốt lời, đừng ôm vào tường.`
     );
   }
+  // Cảnh báo mất đà / Time-stop (#3) khi kèo đi ngang hoặc âm nhẹ quá 45 phút
+  const heldMin = (Date.now() - it.since) / 60000;
+  if (
+    heldMin >= 45 &&
+    cur.activePrice != null &&
+    it.entryPrice > 0 &&
+    cur.activePrice <= it.entryPrice * 1.02 &&
+    cur.activePrice > it.slPrice &&
+    !it.flags.has('TIME_STOP')
+  ) {
+    it.flags.add('TIME_STOP');
+    await watchEvent(
+      it,
+      'STOP_ZONE',
+      { reason: 'momentum_fail', heldMin: Math.round(heldMin), price: cur.activePrice },
+      false,
+      `⏳ <b>$${esc(it.symbol)}</b>: đã giữ ${Math.round(heldMin)}p nhưng chưa bật quá +2% → mất đà, cân nhắc thoát sớm trước SL.`
+    );
+  }
 }
 
 export async function watchCycle() {
@@ -3307,6 +3394,7 @@ export function getSignalsPayload() {
 export function getOverviewPayload(authenticated: boolean): OverviewResponse {
   rolloverCredits();
   const canReadData = !ENV_CFG.checkKey || authenticated;
+  const hitsByMint = groupSmartHitsByMint();
   return {
     ok: true,
     uptimeSec: Math.round(process.uptime()),
@@ -3330,11 +3418,16 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
     },
     config: { ...runtimeCfg },
     signals: canReadData
-      ? [...state.latest.values()].sort(
-          (a, b) =>
-            (Date.parse(b.updatedAt || b.at || '') || 0) - (Date.parse(a.updatedAt || a.at || '') || 0) ||
-            b.score - a.score
-        )
+      ? [...state.latest.values()]
+          .sort(
+            (a, b) =>
+              (Date.parse(b.updatedAt || b.at || '') || 0) - (Date.parse(a.updatedAt || a.at || '') || 0) ||
+              b.score - a.score
+          )
+          .map((item) => {
+            const hits = hitsByMint.get(item.mint);
+            return hits?.length ? { ...item, smartWalletHits: hits } : item;
+          })
       : [],
     gapSaved: canReadData
       ? [...state.gapSaved.values()]
@@ -3348,16 +3441,35 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
               (b.wall?.gapPct ?? 0) - (a.wall?.gapPct ?? 0)
           )
           .slice(0, 200)
+          .map((item) => {
+            const hits = hitsByMint.get(item.mint);
+            return hits?.length ? { ...item, smartWalletHits: hits } : item;
+          })
       : [],
     revivals: canReadData
       ? [...state.revivalSaved.values()]
           .sort((a, b) => {
             const stageRank = (s: RevivalStage) =>
               s === 'EARLY' ? 3 : s === 'BASE' ? 2 : s === 'MOMENTUM' ? 1 : 0;
-            return stageRank(b.stage) - stageRank(a.stage) || b.score - a.score || (b.m5VsBaseline ?? 0) - (a.m5VsBaseline ?? 0);
+            const aConf = hitsByMint.has(a.mint) ? 1 : 0;
+            const bConf = hitsByMint.has(b.mint) ? 1 : 0;
+            return (
+              bConf - aConf ||
+              stageRank(b.stage) - stageRank(a.stage) ||
+              b.score - a.score ||
+              (b.m5VsBaseline ?? 0) - (a.m5VsBaseline ?? 0)
+            );
           })
           .slice(0, 40)
+          .map((item) => {
+            const hits = hitsByMint.get(item.mint);
+            return hits?.length ? { ...item, smartWalletHits: hits } : item;
+          })
       : [],
+    paperSummary: canReadData ? buildPaperSummary() : undefined,
+    smartWallets: canReadData ? getSmartWalletsPayload().wallets : [],
+    smartWalletHits: canReadData ? state.smartWalletHits.slice(0, 30) : [],
+    smartWalletsLastScan: canReadData ? state.smartWalletsLastScan : null,
     watching: canReadData
       ? [...state.watch.values()].map((w) => ({ ...w, flags: [...w.flags] }))
       : [],
@@ -3365,6 +3477,306 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
     recentEvaluations: canReadData ? state.recentEvaluations : [],
     captureStats: canReadData ? buildCaptureStatsPayload() : undefined,
   };
+}
+
+// ───────────────────── #3 PAPER-TRADE TRACKER (RAM ONLY) ─────────────────────
+const PAPER_WALL_TIME_STOP_MIN = 60;
+const PAPER_REVIVAL_TIME_STOP_MIN = 30;
+const PAPER_TRAIL_ARM_PCT = 15;
+const PAPER_TRAIL_PULLBACK_PCT = 8;
+
+function openPaperTradeIfMissing(params: {
+  mint: string;
+  symbol: string;
+  source: PaperTradeSource;
+  entryPriceUsd: number;
+  tpPct: number;
+  slPct: number;
+  now?: number;
+}) {
+  const { mint, symbol, source, entryPriceUsd, tpPct, slPct, now = Date.now() } = params;
+  if (!(entryPriceUsd > 0)) return;
+  const key = `${source}:${mint}`;
+  const existing = state.paperTrades.get(key);
+  if (existing && (existing.status === 'OPEN' || now - (Date.parse(existing.openedAt) || 0) < 6 * 3600000)) {
+    return;
+  }
+  const nowIso = new Date(now).toISOString();
+  state.paperTrades.set(key, {
+    id: `${key}:${now}`,
+    mint,
+    symbol,
+    source,
+    status: 'OPEN',
+    entryPriceUsd,
+    currentPriceUsd: entryPriceUsd,
+    peakPriceUsd: entryPriceUsd,
+    tpPct: Math.max(8, Math.min(200, tpPct)),
+    slPct: Math.max(3, Math.min(40, slPct)),
+    pnlPct: 0,
+    peakPnlPct: 0,
+    openedAt: nowIso,
+    updatedAt: nowIso,
+    closedAt: null,
+  });
+}
+
+function updatePaperTradesForMint(mint: string, priceUsd: number, now = Date.now()) {
+  if (!(priceUsd > 0)) return;
+  const nowIso = new Date(now).toISOString();
+  for (const source of ['WALL_SIGNAL', 'REVIVAL_EARLY'] as PaperTradeSource[]) {
+    const t = state.paperTrades.get(`${source}:${mint}`);
+    if (!t || t.status !== 'OPEN' || !(t.entryPriceUsd > 0)) continue;
+    t.currentPriceUsd = priceUsd;
+    t.peakPriceUsd = Math.max(t.peakPriceUsd, priceUsd);
+    const pnl = ((priceUsd - t.entryPriceUsd) / t.entryPriceUsd) * 100;
+    const peakPnl = ((t.peakPriceUsd - t.entryPriceUsd) / t.entryPriceUsd) * 100;
+    t.pnlPct = sig(pnl, 3) ?? 0;
+    t.peakPnlPct = sig(peakPnl, 3) ?? 0;
+    t.updatedAt = nowIso;
+
+    const heldMin = (now - (Date.parse(t.openedAt) || now)) / 60000;
+    const timeLimit = source === 'REVIVAL_EARLY' ? PAPER_REVIVAL_TIME_STOP_MIN : PAPER_WALL_TIME_STOP_MIN;
+    const pullbackFromPeak =
+      t.peakPriceUsd > 0 ? ((t.peakPriceUsd - priceUsd) / t.peakPriceUsd) * 100 : 0;
+
+    if (pnl >= t.tpPct) {
+      t.status = 'WIN_TP';
+      t.closedAt = nowIso;
+    } else if (pnl <= -t.slPct) {
+      t.status = 'LOSS_SL';
+      t.closedAt = nowIso;
+    } else if (peakPnl >= PAPER_TRAIL_ARM_PCT && pullbackFromPeak >= PAPER_TRAIL_PULLBACK_PCT) {
+      t.status = 'WIN_TRAIL';
+      t.closedAt = nowIso;
+    } else if (heldMin >= timeLimit && pnl <= 2) {
+      t.status = 'TIME_STOP';
+      t.closedAt = nowIso;
+    }
+  }
+}
+
+function summarizePaperBucket(items: PaperTradeRecord[]): PaperBucketStats {
+  const open = items.filter((i) => i.status === 'OPEN');
+  const closed = items.filter((i) => i.status !== 'OPEN');
+  const wins = closed.filter((i) => i.pnlPct > 0);
+  const losses = closed.filter((i) => i.pnlPct <= 0);
+  const timeStops = closed.filter((i) => i.status === 'TIME_STOP');
+  const winSum = wins.reduce((s, i) => s + i.pnlPct, 0);
+  const lossAbsSum = losses.reduce((s, i) => s + Math.abs(i.pnlPct), 0);
+  const totalPnl = closed.reduce((s, i) => s + i.pnlPct, 0);
+  return {
+    total: items.length,
+    open: open.length,
+    closed: closed.length,
+    wins: wins.length,
+    losses: losses.length,
+    timeStops: timeStops.length,
+    winRatePct: closed.length > 0 ? sig((wins.length / closed.length) * 100, 3) : null,
+    avgWinPct: wins.length > 0 ? sig(winSum / wins.length, 3) : null,
+    avgLossPct: losses.length > 0 ? sig(-(lossAbsSum / losses.length), 3) : null,
+    avgPnlPct: closed.length > 0 ? sig(totalPnl / closed.length, 3) : null,
+    profitFactor: lossAbsSum > 0 ? sig(winSum / lossAbsSum, 3) : winSum > 0 ? 99 : null,
+  };
+}
+
+function buildPaperSummary(): PaperSummary {
+  const all = [...state.paperTrades.values()].sort(
+    (a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
+  );
+  return {
+    overall: summarizePaperBucket(all),
+    wall: summarizePaperBucket(all.filter((t) => t.source === 'WALL_SIGNAL')),
+    revival: summarizePaperBucket(all.filter((t) => t.source === 'REVIVAL_EARLY')),
+    recent: all.slice(0, 25),
+  };
+}
+
+// ──────────────── #4 SMART WALLET WATCH (MAX 5 VÍ, SIÊU NHẸ) ────────────────
+const MAX_SMART_WALLETS = 5;
+const SMART_WALLET_COOLDOWN_MS = 5 * 60 * 1000; // 5 phút/ví
+const STABLE_MINTS = new Set([
+  'So11111111111111111111111111111111111111112',
+  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
+]);
+
+function groupSmartHitsByMint(): Map<string, SmartWalletHit[]> {
+  const map = new Map<string, SmartWalletHit[]>();
+  const cutoff = Date.now() - 6 * 3600000;
+  for (const h of state.smartWalletHits) {
+    if ((Date.parse(h.at) || 0) < cutoff) continue;
+    const arr = map.get(h.mint) || [];
+    if (!arr.some((x) => x.wallet === h.wallet && x.signature === h.signature)) {
+      arr.push(h);
+      map.set(h.mint, arr);
+    }
+  }
+  return map;
+}
+
+export function getSmartWalletsPayload() {
+  return {
+    wallets: [...state.smartWallets.values()].map(({ seenSigs: _s, lastCheckedMs: _l, ...rest }) => rest),
+    hits: state.smartWalletHits.slice(0, 30),
+    lastScan: state.smartWalletsLastScan,
+  };
+}
+
+export function addSmartWallet(address: string, label?: string): SmartWalletEntry {
+  const cleanAddr = String(address || '').trim();
+  new PublicKey(cleanAddr); // throws on invalid base58 Solana address
+  const existing = state.smartWallets.get(cleanAddr);
+  if (existing) {
+    if (label && label.trim()) existing.label = label.trim().slice(0, 24);
+    const { seenSigs: _s, lastCheckedMs: _l, ...rest } = existing;
+    return rest;
+  }
+  if (state.smartWallets.size >= MAX_SMART_WALLETS) {
+    throw new Error(`Tối đa ${MAX_SMART_WALLETS} ví theo dõi để giữ nhẹ quota Helius.`);
+  }
+  const entry = {
+    address: cleanAddr,
+    label: (label || '').trim().slice(0, 24) || `Ví ${state.smartWallets.size + 1}`,
+    addedAt: new Date().toISOString(),
+    lastCheckedAt: null as string | null,
+    lastError: null as string | null,
+    buyCount: 0,
+    seenSigs: new Set<string>(),
+    lastCheckedMs: 0,
+  };
+  state.smartWallets.set(cleanAddr, entry);
+  const { seenSigs: _s, lastCheckedMs: _l, ...rest } = entry;
+  return rest;
+}
+
+export function removeSmartWallet(address: string): boolean {
+  return state.smartWallets.delete(String(address || '').trim());
+}
+
+async function rpcJsonRaw(method: string, params: unknown[]) {
+  if (!ENV_CFG.rpc) throw new Error('Chưa cấu hình HELIUS_RPC_URL');
+  const res = await meteredHeliusFetch(ENV_CFG.rpc, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
+  const data = (await res.json()) as { result?: unknown; error?: { message?: string } };
+  if (data.error) throw new Error(data.error.message || 'RPC error');
+  return data.result;
+}
+
+export async function checkSmartWallets(force = false): Promise<{ checked: number; newBuys: number }> {
+  if (!conn || state.smartWallets.size === 0 || isBudgetExhausted()) {
+    return { checked: 0, newBuys: 0 };
+  }
+  if (!force && isThrottled()) return { checked: 0, newBuys: 0 };
+
+  const now = Date.now();
+  let checked = 0;
+  let newBuys = 0;
+  const WSOL = 'So11111111111111111111111111111111111111112';
+
+  for (const w of state.smartWallets.values()) {
+    if (!force && now - w.lastCheckedMs < SMART_WALLET_COOLDOWN_MS) continue;
+    w.lastCheckedMs = now;
+    checked++;
+    try {
+      const sigs = (await rpcJsonRaw('getSignaturesForAddress', [w.address, { limit: 6 }])) as Array<{
+        signature: string;
+        err: unknown;
+        blockTime?: number;
+      }>;
+      const isFirstSeed = w.seenSigs.size === 0 && !w.lastCheckedAt;
+      w.lastCheckedAt = new Date(now).toISOString();
+      w.lastError = null;
+      if (!Array.isArray(sigs) || !sigs.length) continue;
+
+      const freshSigs = sigs.filter((s) => !s.err && s.signature && !w.seenSigs.has(s.signature));
+      for (const s of sigs) {
+        if (s.signature) w.seenSigs.add(s.signature);
+      }
+      while (w.seenSigs.size > 60) {
+        const first = w.seenSigs.values().next().value;
+        if (!first) break;
+        w.seenSigs.delete(first);
+      }
+      // Lần đầu thêm ví: chỉ lấy 1 giao dịch mới nhất làm mốc, tránh spam đọc tx cũ
+      const toParse = isFirstSeed ? freshSigs.slice(0, 1) : freshSigs.slice(0, 2);
+
+      for (const s of toParse) {
+        const tx = (await rpcJsonRaw('getTransaction', [
+          s.signature,
+          { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 },
+        ])) as {
+          blockTime?: number;
+          meta?: {
+            preBalances?: number[];
+            postBalances?: number[];
+            preTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number } }>;
+            postTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number } }>;
+          };
+          transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
+        } | null;
+        if (!tx?.meta) continue;
+
+        const preT = new Map<string, number>();
+        const postT = new Map<string, number>();
+        for (const b of tx.meta.preTokenBalances || []) {
+          if (b.owner === w.address && b.mint) {
+            preT.set(b.mint, (preT.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
+          }
+        }
+        for (const b of tx.meta.postTokenBalances || []) {
+          if (b.owner === w.address && b.mint) {
+            postT.set(b.mint, (postT.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
+          }
+        }
+        const keys = (tx.transaction?.message?.accountKeys || []).map((k) =>
+          typeof k === 'string' ? k : k.pubkey || ''
+        );
+        const idx = keys.indexOf(w.address);
+        const solDelta =
+          idx >= 0 && tx.meta.preBalances && tx.meta.postBalances
+            ? (tx.meta.postBalances[idx] - tx.meta.preBalances[idx]) / 1e9
+            : 0;
+        const wsolDelta = (postT.get(WSOL) || 0) - (preT.get(WSOL) || 0);
+        const totalSolDelta = solDelta + wsolDelta;
+
+        for (const mint of new Set([...preT.keys(), ...postT.keys()])) {
+          if (STABLE_MINTS.has(mint)) continue;
+          const d = (postT.get(mint) || 0) - (preT.get(mint) || 0);
+          if (d <= 0) continue; // chỉ ghi lệnh MUA
+          if (state.smartWalletHits.some((h) => h.signature === s.signature && h.mint === mint)) continue;
+
+          const knownSymbol =
+            state.revivalSaved.get(mint)?.symbol ||
+            state.gapSaved.get(mint)?.symbol ||
+            state.latest.get(mint)?.symbol ||
+            mint.slice(0, 6);
+          const atIso = new Date((s.blockTime || Math.floor(now / 1000)) * 1000).toISOString();
+          state.smartWalletHits.unshift({
+            wallet: w.address,
+            label: w.label,
+            mint,
+            symbol: knownSymbol,
+            tokenDelta: Math.round(d * 100) / 100,
+            solSpent: totalSolDelta < -0.005 ? Math.round(Math.abs(totalSolDelta) * 1000) / 1000 : null,
+            signature: s.signature,
+            at: atIso,
+          });
+          w.buyCount += 1;
+          newBuys += 1;
+        }
+      }
+    } catch (e: unknown) {
+      w.lastError = (e as Error).message;
+    }
+  }
+  state.smartWalletHits = state.smartWalletHits.slice(0, 40);
+  if (checked > 0) state.smartWalletsLastScan = new Date(now).toISOString();
+  return { checked, newBuys };
 }
 
 async function loop(fn: () => Promise<unknown>, getEverySec: () => number, name: string) {
@@ -3407,6 +3819,15 @@ export async function startBackgroundBotwall() {
           'watch'
         ),
       15000
+    );
+    setTimeout(
+      () =>
+        loop(
+          () => checkSmartWallets(false),
+          () => (isThrottled() ? 600 : 300),
+          'smart-wallets'
+        ),
+      45000
     );
   } catch (e: unknown) {
     state.lastError = (e as Error).message;

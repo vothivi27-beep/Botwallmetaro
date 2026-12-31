@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BarChart3, Eye, Flame, Radar, Search, SlidersHorizontal } from 'lucide-react';
 import { CaptureStatsPanel } from './components/CaptureStatsPanel';
 import { InfraSetupPanel } from './components/InfraSetupPanel';
@@ -17,6 +17,39 @@ import { fmtRelativeTime } from './utils/format';
 
 type TabKey = 'signals' | 'revival' | 'stats' | 'inspector' | 'watcher' | 'infra';
 
+const SMART_WALLETS_STORAGE_KEY = 'mwr_smart_wallets_v1';
+
+interface SavedSmartWallet {
+  address: string;
+  label: string;
+}
+
+function readSavedWallets(): SavedSmartWallet[] {
+  try {
+    const raw = window.localStorage.getItem(SMART_WALLETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x) => x && typeof x.address === 'string' && x.address.trim().length >= 32)
+      .slice(0, 5)
+      .map((x) => ({
+        address: String(x.address).trim(),
+        label: typeof x.label === 'string' ? x.label.trim() : '',
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function writeSavedWallets(list: SavedSmartWallet[]): void {
+  try {
+    window.localStorage.setItem(SMART_WALLETS_STORAGE_KEY, JSON.stringify(list.slice(0, 5)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabKey>('signals');
   const [accessKey, setAccessKey] = useState<string>('');
@@ -31,6 +64,8 @@ export default function App() {
   const [discoverLoading, setDiscoverLoading] = useState(false);
 
   const [scanning, setScanning] = useState(false);
+  const [checkingWallets, setCheckingWallets] = useState(false);
+  const walletSyncedRef = useRef(false);
   const [inspectTargetMint, setInspectTargetMint] = useState<string>('');
   const [selectedSignal, setSelectedSignal] = useState<WallSignalRecord | null>(null);
   const [reloadingDetail, setReloadingDetail] = useState(false);
@@ -187,6 +222,69 @@ export default function App() {
     void fetchDiscover(true);
   };
 
+  const handleAddWallet = async (address: string, label?: string) => {
+    const res = await fetch('/api/smart-wallets', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'content-type': 'application/json' },
+      body: JSON.stringify({ address, label }),
+    });
+    const data = (await res.json()) as {
+      error?: string;
+      wallets?: Array<{ address: string; label: string }>;
+    };
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (Array.isArray(data.wallets)) {
+      writeSavedWallets(data.wallets.map((w) => ({ address: w.address, label: w.label })));
+    }
+    await fetchOverview();
+  };
+
+  const handleRemoveWallet = async (address: string) => {
+    const res = await fetch(`/api/smart-wallets/${encodeURIComponent(address)}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    const data = (await res.json()) as {
+      error?: string;
+      wallets?: Array<{ address: string; label: string }>;
+    };
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (Array.isArray(data.wallets)) {
+      writeSavedWallets(data.wallets.map((w) => ({ address: w.address, label: w.label })));
+    } else {
+      writeSavedWallets(readSavedWallets().filter((w) => w.address !== address));
+    }
+    await fetchOverview();
+  };
+
+  const handleCheckWallets = async () => {
+    setCheckingWallets(true);
+    setBannerMessage(null);
+    try {
+      const res = await fetch('/api/smart-wallets/check', {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        checked?: number;
+        newBuys?: number;
+        skippedReason?: string;
+      };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.skippedReason) {
+        setBannerMessage(`Quét ví tạm bỏ qua: ${data.skippedReason}`);
+      } else {
+        setBannerMessage(`Đã quét ${data.checked ?? 0} ví, phát hiện ${data.newBuys ?? 0} lệnh mua mới.`);
+      }
+      await fetchOverview();
+    } catch (e: unknown) {
+      setBannerMessage((e as Error).message);
+    } finally {
+      setCheckingWallets(false);
+    }
+  };
+
   const openInspectorForMint = (mint: string) => {
     setInspectTargetMint(mint);
     setTab('inspector');
@@ -199,6 +297,33 @@ export default function App() {
   };
 
   const locked = Boolean(overview?.integrations.authProtected && !overview.integrations.authenticated);
+
+  // Auto-restore smart wallets from browser localStorage after Render restart (0 Supabase writes)
+  useEffect(() => {
+    if (!overview || locked || walletSyncedRef.current) return;
+    walletSyncedRef.current = true;
+    const serverWallets = overview.smartWallets ?? [];
+    if (serverWallets.length > 0) {
+      writeSavedWallets(serverWallets.map((w) => ({ address: w.address, label: w.label })));
+      return;
+    }
+    const saved = readSavedWallets();
+    if (saved.length === 0) return;
+    void (async () => {
+      for (const w of saved) {
+        try {
+          await fetch('/api/smart-wallets', {
+            method: 'POST',
+            headers: { ...authHeaders(), 'content-type': 'application/json' },
+            body: JSON.stringify({ address: w.address, label: w.label || undefined }),
+          });
+        } catch {
+          // ignore single restore errors
+        }
+      }
+      await fetchOverview();
+    })();
+  }, [overview, locked, authHeaders, fetchOverview]);
   const credits = overview?.credits;
   const creditPct =
     credits && credits.dailyBudget > 0
@@ -469,6 +594,16 @@ export default function App() {
               <WatcherTimeline
                 watching={overview.watching}
                 events={overview.events}
+                paperSummary={overview.paperSummary}
+                smartWallets={overview.smartWallets ?? []}
+                smartWalletHits={overview.smartWalletHits ?? []}
+                smartWalletsLastScan={overview.smartWalletsLastScan ?? null}
+                heliusReady={overview.integrations.heliusRpc}
+                locked={locked}
+                checkingWallets={checkingWallets}
+                onAddWallet={handleAddWallet}
+                onRemoveWallet={handleRemoveWallet}
+                onCheckWallets={handleCheckWallets}
                 onInspectMint={openInspectorForMint}
               />
             )}

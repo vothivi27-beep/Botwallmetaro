@@ -6,11 +6,15 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import {
   ENV_CFG,
+  addSmartWallet,
+  checkSmartWallets,
   evaluateMint,
   discoverLiveFeed,
   getHealthPayload,
   getOverviewPayload,
   getSignalsPayload,
+  getSmartWalletsPayload,
+  removeSmartWallet,
   scanCycle,
   setScannerPaused,
   startBackgroundBotwall,
@@ -140,6 +144,39 @@ async function createApp() {
     try {
       const updated = updateRuntimeConfig(req.body as Record<string, unknown>);
       res.json({ ok: true, config: updated });
+    } catch (e: unknown) {
+      res.status(400).json({ error: (e as Error).message });
+    }
+  });
+
+  app.get('/api/smart-wallets', (req, res) => {
+    if (ENV_CFG.checkKey && !isAuthorized(req)) {
+      res.json({ wallets: [], hits: [], lastScan: null });
+      return;
+    }
+    res.json(getSmartWalletsPayload());
+  });
+
+  app.post('/api/smart-wallets', requireAuth, (req, res) => {
+    const addr = String(req.body?.address || '').trim();
+    const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
+    try {
+      const wallet = addSmartWallet(addr, label);
+      res.json({ ok: true, wallet, ...getSmartWalletsPayload() });
+    } catch (e: unknown) {
+      res.status(400).json({ error: (e as Error).message });
+    }
+  });
+
+  app.delete('/api/smart-wallets/:address', requireAuth, (req, res) => {
+    const ok = removeSmartWallet(req.params.address);
+    res.json({ ok, ...getSmartWalletsPayload() });
+  });
+
+  app.post('/api/smart-wallets/check', requireAuth, async (_req, res) => {
+    try {
+      const result = await checkSmartWallets(true);
+      res.json({ ok: true, ...result, ...getSmartWalletsPayload() });
     } catch (e: unknown) {
       res.status(400).json({ error: (e as Error).message });
     }

@@ -212,3 +212,80 @@ export function revivalStageMeta(stage: 'BASE' | 'EARLY' | 'MOMENTUM' | 'EXTENDE
       };
   }
 }
+
+export function estimateSafeTradeSize(liqUsd: number | null | undefined): {
+  safeUsd: number;
+  maxUsd: number;
+  lowLiquidity: boolean;
+} | null {
+  if (liqUsd == null || !Number.isFinite(liqUsd) || liqUsd <= 0) return null;
+  // Constant-product AMM: side reserve ≈ LP/2, so ~1% price impact ≈ LP * 0.005, ~2% ≈ LP * 0.01
+  const safeUsd = Math.max(10, Math.round(liqUsd * 0.005));
+  const maxUsd = Math.max(20, Math.round(liqUsd * 0.01));
+  return { safeUsd, maxUsd, lowLiquidity: liqUsd < 15000 };
+}
+
+export function assessBotVolume(m: {
+  vol5m?: number;
+  buys5m?: number;
+  sells5m?: number;
+  chg5m?: number;
+}): {
+  level: 'ORGANIC' | 'MIXED' | 'BOT_LIKELY';
+  label: string;
+  avgTradeUsd5m: number | null;
+  cls: string;
+  note: string;
+} {
+  const vol5m = m.vol5m ?? 0;
+  const buys5m = m.buys5m ?? 0;
+  const sells5m = m.sells5m ?? 0;
+  const chg5m = m.chg5m ?? 0;
+  const tx5m = buys5m + sells5m;
+  const avgTradeUsd5m = tx5m > 0 && vol5m > 0 ? vol5m / tx5m : null;
+  const balanceRatio = tx5m > 0 ? Math.min(buys5m, sells5m) / Math.max(buys5m, sells5m, 1) : 0;
+
+  if (
+    (tx5m >= 6 && balanceRatio >= 0.78 && vol5m >= 500 && avgTradeUsd5m != null && avgTradeUsd5m >= 120) ||
+    (tx5m >= 12 && Math.abs(chg5m) <= 2.5 && vol5m >= 1500)
+  ) {
+    return {
+      level: 'BOT_LIKELY',
+      label: 'Nghi vol bot / đảo nhanh',
+      avgTradeUsd5m,
+      cls: 'text-rose-300 border-rose-500/35 bg-rose-500/10',
+      note: 'Mua/Bán 5p gần cân bằng với volume lớn — dễ có bot scalper/bump đảo tay.',
+    };
+  }
+  if (tx5m >= 8 && balanceRatio >= 0.65 && Math.abs(chg5m) <= 4) {
+    return {
+      level: 'MIXED',
+      label: 'Vol 2 chiều đan xen',
+      avgTradeUsd5m,
+      cls: 'text-amber-200 border-amber-500/30 bg-amber-500/10',
+      note: 'Nhịp mua/bán 5p giằng co, nên chờ nến bứt rõ hướng.',
+    };
+  }
+  return {
+    level: 'ORGANIC',
+    label: 'Dòng tiền sạch',
+    avgTradeUsd5m,
+    cls: 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10',
+    note: 'Chưa thấy dấu hiệu bot đảo vol bất thường ở khung 5p.',
+  };
+}
+
+export function paperStatusMeta(status: string): { label: string; cls: string } {
+  switch (status) {
+    case 'WIN_TP':
+      return { label: 'Chốt TP', cls: 'text-emerald-300' };
+    case 'WIN_TRAIL':
+      return { label: 'Trailing lãi', cls: 'text-emerald-400' };
+    case 'LOSS_SL':
+      return { label: 'Chạm SL', cls: 'text-rose-400' };
+    case 'TIME_STOP':
+      return { label: 'Mất đà (Time-stop)', cls: 'text-amber-300' };
+    default:
+      return { label: 'Đang mở', cls: 'text-sky-300' };
+  }
+}

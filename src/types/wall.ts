@@ -110,6 +110,7 @@ export interface WallSignalRecord {
   market?: MarketMetrics;
   wall?: WallAnalysis;
   plan?: TradePlan | null;
+  smartWalletHits?: SmartWalletHit[];
   at?: string;
   firstSeen?: string;
   updatedAt?: string;
@@ -243,6 +244,69 @@ export interface CaptureStatsPayload {
 }
 
 export type RevivalStage = 'BASE' | 'EARLY' | 'MOMENTUM' | 'EXTENDED';
+export type BotVolumeLevel = 'ORGANIC' | 'MIXED' | 'BOT_LIKELY';
+
+export interface SmartWalletEntry {
+  address: string;
+  label: string;
+  addedAt: string;
+  lastCheckedAt: string | null;
+  lastError?: string | null;
+  buyCount: number;
+}
+
+export interface SmartWalletHit {
+  wallet: string;
+  label: string;
+  mint: string;
+  symbol: string;
+  tokenDelta: number;
+  solSpent: number | null;
+  signature: string;
+  at: string;
+}
+
+export type PaperTradeSource = 'WALL_SIGNAL' | 'REVIVAL_EARLY';
+export type PaperTradeStatus = 'OPEN' | 'WIN_TP' | 'WIN_TRAIL' | 'LOSS_SL' | 'TIME_STOP';
+
+export interface PaperTradeRecord {
+  id: string;
+  mint: string;
+  symbol: string;
+  source: PaperTradeSource;
+  status: PaperTradeStatus;
+  entryPriceUsd: number;
+  currentPriceUsd: number;
+  peakPriceUsd: number;
+  tpPct: number;
+  slPct: number;
+  pnlPct: number;
+  peakPnlPct: number;
+  openedAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export interface PaperBucketStats {
+  total: number;
+  open: number;
+  closed: number;
+  wins: number;
+  losses: number;
+  timeStops: number;
+  winRatePct: number | null;
+  avgWinPct: number | null;
+  avgLossPct: number | null;
+  avgPnlPct: number | null;
+  profitFactor: number | null;
+}
+
+export interface PaperSummary {
+  overall: PaperBucketStats;
+  wall: PaperBucketStats;
+  revival: PaperBucketStats;
+  recent: PaperTradeRecord[];
+}
 
 export interface RevivalCandidate extends DexPaidTags {
   mint: string;
@@ -271,7 +335,10 @@ export interface RevivalCandidate extends DexPaidTags {
   m5Share1h: number | null;
   m5VsBaseline: number | null;
   turnover1h: number | null;
+  botVolumeLevel?: BotVolumeLevel;
+  avgTradeUsd5m?: number | null;
   hasMeteoraWallDex: boolean;
+  smartWalletHits?: SmartWalletHit[];
   reasons: string[];
   warnings: string[];
   firstSeenAt: string;
@@ -309,5 +376,9 @@ export interface OverviewResponse {
   recentEvaluations?: RecentEvaluation[];
   gapSaved?: WallSignalRecord[];
   revivals?: RevivalCandidate[];
+  paperSummary?: PaperSummary;
+  smartWallets?: SmartWalletEntry[];
+  smartWalletHits?: SmartWalletHit[];
+  smartWalletsLastScan?: string | null;
   captureStats?: CaptureStatsPayload;
 }

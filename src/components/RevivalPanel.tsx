@@ -3,6 +3,7 @@ import { ExternalLink, RefreshCw, Search } from 'lucide-react';
 import type { RevivalCandidate, RevivalStage } from '../types/wall';
 import {
   debotUrl,
+  estimateSafeTradeSize,
   fmtAgeMin,
   fmtPct,
   fmtRelativeTime,
@@ -193,6 +194,15 @@ export function RevivalPanel({
 
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-mono text-slate-300 tabular-nums">
                     <span>{fmtUsd(item.mc)} / {fmtUsd(item.liqUsd)}</span>
+                    {(() => {
+                      const sz = estimateSafeTradeSize(item.liqUsd);
+                      return sz ? (
+                        <>
+                          <span className="text-slate-600">·</span>
+                          <span className="text-slate-300">Size ~{fmtUsd(sz.safeUsd)}</span>
+                        </>
+                      ) : null;
+                    })()}
                     <span className="text-slate-600">·</span>
                     <span className="text-emerald-300">
                       Vol 5p {item.m5VsBaseline != null ? `x${item.m5VsBaseline.toFixed(1)}` : '—'} TB 24h
@@ -204,6 +214,19 @@ export function RevivalPanel({
                       </>
                     )}
                   </div>
+
+                  {item.smartWalletHits && item.smartWalletHits.length > 0 && (
+                    <div className="text-[11px] font-mono text-emerald-300">
+                      Trùng khớp: {item.smartWalletHits.map((h) => h.label).join(', ')} vừa mua
+                    </div>
+                  )}
+
+                  {item.botVolumeLevel === 'BOT_LIKELY' && (
+                    <div className="text-[11px] font-mono text-rose-300">
+                      Cảnh báo: Nghi vol bot / đảo nhanh
+                      {item.avgTradeUsd5m != null ? ` (TB ${fmtUsd(item.avgTradeUsd5m)}/lệnh)` : ''}
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono text-slate-300 tabular-nums">
                     <span>5p {fmtUsd(item.vol5m)} / 1h {fmtUsd(item.vol1h)} / 24h {fmtUsd(item.vol24h)}</span>
@@ -336,11 +359,30 @@ export function RevivalPanel({
                       </td>
                       <td className="py-3 px-3 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
                         <div>{fmtUsd(item.mc)} / {fmtUsd(item.liqUsd)}</div>
+                        {(() => {
+                          const sz = estimateSafeTradeSize(item.liqUsd);
+                          return sz ? (
+                            <div className="text-[11px] text-slate-400">
+                              Size ~{fmtUsd(sz.safeUsd)}{sz.lowLiquidity ? ' · LP mỏng' : ''}
+                            </div>
+                          ) : null;
+                        })()}
                         <div className="text-[11px] text-slate-500">
                           {fmtUsd(item.vol1h)}/1h · {fmtUsd(item.vol24h)}/24h
                         </div>
                       </td>
                       <td className="py-3 px-3 max-w-xs space-y-1">
+                        {item.smartWalletHits && item.smartWalletHits.length > 0 && (
+                          <div className="text-[11px] font-mono text-emerald-300">
+                            Trùng khớp: {item.smartWalletHits.map((h) => h.label).join(', ')} vừa mua
+                          </div>
+                        )}
+                        {item.botVolumeLevel === 'BOT_LIKELY' && (
+                          <div className="text-[11px] font-mono text-rose-300">
+                            ! Nghi vol bot / đảo nhanh
+                            {item.avgTradeUsd5m != null ? ` (TB ${fmtUsd(item.avgTradeUsd5m)}/lệnh)` : ''}
+                          </div>
+                        )}
                         {item.reasons.length > 0 && (
                           <div className="text-slate-300">+ {item.reasons.join(' · ')}</div>
                         )}

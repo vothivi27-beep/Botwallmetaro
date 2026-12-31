@@ -2,9 +2,11 @@ import { useState } from 'react';
 import { Check, Copy, ExternalLink, X } from 'lucide-react';
 import type { WallSignalRecord } from '../types/wall';
 import {
+  assessBotVolume,
   assessMainFlow,
   debotUrl,
   debotWalletUrl,
+  estimateSafeTradeSize,
   fmtAgeMin,
   fmtPrice,
   fmtRelativeTime,
@@ -137,6 +139,24 @@ export function SignalDetailModal({
           </div>
         </div>
 
+        {/* Smart Wallet Confluence Alert (#4) */}
+        {signal.smartWalletHits && signal.smartWalletHits.length > 0 && (
+          <div className="px-3 py-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-xs text-emerald-200 space-y-1">
+            <div className="font-semibold">
+              Trùng khớp kép: Ví theo dõi vừa mua token này
+            </div>
+            <div className="text-[11px] font-mono text-emerald-300/90">
+              {signal.smartWalletHits
+                .slice(0, 3)
+                .map(
+                  (h) =>
+                    `${h.label}${h.solSpent != null ? ` (${h.solSpent.toFixed(2)} SOL)` : ''} · ${fmtRelativeTime(h.at)}`
+                )
+                .join(' | ')}
+            </div>
+          </div>
+        )}
+
         {/* Chart */}
         {w && <BinWallChart wall={w} plan={p} />}
 
@@ -170,6 +190,24 @@ export function SignalDetailModal({
                 </div>
               </div>
             </div>
+            {(() => {
+              const sz = estimateSafeTradeSize(m?.liqUsd);
+              if (!sz) return null;
+              return (
+                <div className="mt-2 px-3 py-2 rounded-md border border-slate-800/80 bg-slate-950/40 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                  <span className="text-slate-400">
+                    Size an toàn (~1% trượt giá):{' '}
+                    <span className="text-emerald-300 font-semibold">{fmtUsd(sz.safeUsd)}</span>
+                  </span>
+                  <span className="text-slate-400">
+                    Tối đa (~2%): <span className="text-amber-300 font-semibold">{fmtUsd(sz.maxUsd)}</span>
+                  </span>
+                  {sz.lowLiquidity && (
+                    <span className="text-rose-300">LP mỏng — cẩn thận trượt giá khứ hồi</span>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         )}
 
@@ -301,12 +339,22 @@ export function SignalDetailModal({
             </h3>
             {(() => {
               const flow = m ? assessMainFlow(m) : null;
+              const botCheck = m ? assessBotVolume(m) : null;
               return (
                 <div className="space-y-2.5 border-t border-slate-800 pt-2.5">
                   {flow && (
                     <div className={`px-2.5 py-2 rounded-md border text-xs ${flow.cls}`}>
                       <div className="font-semibold">{flow.label}</div>
                       <div className="text-[11px] opacity-90 mt-0.5">{flow.note}</div>
+                    </div>
+                  )}
+                  {botCheck && botCheck.level !== 'ORGANIC' && (
+                    <div className={`px-2.5 py-2 rounded-md border text-xs ${botCheck.cls}`}>
+                      <div className="font-semibold">
+                        {botCheck.label}
+                        {botCheck.avgTradeUsd5m != null ? ` (TB ${fmtUsd(botCheck.avgTradeUsd5m)}/lệnh)` : ''}
+                      </div>
+                      <div className="text-[11px] opacity-90 mt-0.5">{botCheck.note}</div>
                     </div>
                   )}
                   <dl className="space-y-2 text-xs">

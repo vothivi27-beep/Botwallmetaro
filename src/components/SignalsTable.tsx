@@ -284,6 +284,12 @@ export function SignalsTable({
                         </div>
                       )}
 
+                      {item.smartWalletHits && item.smartWalletHits.length > 0 && (
+                        <div className="text-[11px] font-mono text-emerald-300">
+                          Ví theo dõi vừa mua: {item.smartWalletHits.map((h) => h.label).join(', ')}
+                        </div>
+                      )}
+
                       <p className="text-xs text-slate-300 leading-relaxed">{detail}</p>
 
                       <div className="flex items-center justify-between gap-2 pt-1">
@@ -394,7 +400,14 @@ export function SignalsTable({
                           <td className="py-3 px-3 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
                             {fmtUsd(item.market?.mc)} / {fmtUsd(item.market?.liqUsd)}
                           </td>
-                          <td className="py-3 px-3 text-slate-300 max-w-xs">{detail}</td>
+                          <td className="py-3 px-3 text-slate-300 max-w-xs space-y-1">
+                            {item.smartWalletHits && item.smartWalletHits.length > 0 && (
+                              <div className="text-[11px] font-mono text-emerald-300">
+                                Ví theo dõi vừa mua: {item.smartWalletHits.map((h) => h.label).join(', ')}
+                              </div>
+                            )}
+                            <div>{detail}</div>
+                          </td>
                           <td className="py-3 px-3 text-right font-mono text-amber-300/90 tabular-nums whitespace-nowrap">
                             {fmtTimeRemaining(item.expiresAt)}
                           </td>
@@ -695,6 +708,12 @@ export function SignalsTable({
                       )}
                     </div>
 
+                    {s.smartWalletHits && s.smartWalletHits.length > 0 && (
+                      <div className="text-[11px] font-mono text-emerald-300">
+                        Ví theo dõi vừa mua: {s.smartWalletHits.map((h) => h.label).join(', ')}
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-between text-xs font-mono text-slate-400 tabular-nums">
                       <span>
                         {fmtUsd(s.market?.mc)} / {fmtUsd(s.market?.liqUsd)}
@@ -757,6 +776,11 @@ export function SignalsTable({
                         <td className="py-3 px-4">
                           <div className="font-semibold text-slate-100">${s.symbol}</div>
                           <div className="font-mono text-slate-400 mt-0.5">{shortAddr(s.mint)}</div>
+                          {s.smartWalletHits && s.smartWalletHits.length > 0 && (
+                            <div className="text-[11px] font-mono text-emerald-300 mt-0.5">
+                              Ví theo dõi vừa mua: {s.smartWalletHits.map((h) => h.label).join(', ')}
+                            </div>
+                          )}
                           <a
                             href={debotUrl(s.mint)}
                             target="_blank"
