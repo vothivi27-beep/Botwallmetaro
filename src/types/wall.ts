@@ -72,6 +72,8 @@ export interface WallAnalysis {
   authorities?: {
     mintRevoked: boolean;
     freezeRevoked: boolean;
+    mintUnknown?: boolean;
+    freezeUnknown?: boolean;
   };
   wallPct: number;
   binCount: number;

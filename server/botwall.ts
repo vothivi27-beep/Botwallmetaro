@@ -114,6 +114,9 @@ export const ENV_CFG = {
   frontCumPct: num('FRONT_CUM_PCT', 0.2),
   scanRangePct: num('SCAN_RANGE_PCT', 400),
   maxBins: num('MAX_BINS', 4000),
+  meteoraNewPages: num('METEORA_NEW_PAGES', 2),
+  meteoraVolPages: num('METEORA_VOL_PAGES', 3),
+  meteoraPageSize: num('METEORA_PAGE_SIZE', 100),
   nearFrontPct: num('NEAR_FRONT_PCT', 4),
   watchTtlMin: num('WATCH_TTL_MIN', 180),
   watchMax: num('WATCH_MAX', 15),
@@ -891,8 +894,9 @@ async function getMintMeta(mint: string) {
     meta = {
       raw: BigInt(s.value.amount),
       decimals: s.value.decimals,
-      mintAuthority: null,
-      freezeAuthority: null,
+      // Không đọc được authority → coi là CHƯA revoke (an toàn), không được mặc định là đã revoke.
+      mintAuthority: 'unknown',
+      freezeAuthority: 'unknown',
       at: Date.now(),
     };
   }
@@ -1285,6 +1289,8 @@ async function analyzeWall(poolAddr: string, mint: string, { keepPool = false } 
     authorities: {
       mintRevoked: !mintMeta.mintAuthority,
       freezeRevoked: !mintMeta.freezeAuthority,
+      mintUnknown: mintMeta.mintAuthority === 'unknown',
+      freezeUnknown: mintMeta.freezeAuthority === 'unknown',
     },
     ...w,
     _pool: keepPool ? pool : undefined,
@@ -1472,6 +1478,8 @@ async function analyzeRaydiumClmmWall(poolAddr: string, mint: string): Promise<W
     authorities: {
       mintRevoked: !mintMeta.mintAuthority,
       freezeRevoked: !mintMeta.freezeAuthority,
+      mintUnknown: mintMeta.mintAuthority === 'unknown',
+      freezeUnknown: mintMeta.freezeAuthority === 'unknown',
     },
     ...w,
   };
@@ -1514,7 +1522,9 @@ export function decide(
     );
   }
   need(market.vol1h >= cfg.minVolH1, `volume 1h thấp (${fmtUsd(market.vol1h)})`);
-  need(market.bs >= cfg.minBs, `B/S 1h ${market.bs.toFixed(2)} yếu`);
+  // Pool chỉ có dữ liệu từ Meteora datapi thì buys/sells = 0 → không phải "bên bán áp đảo", chỉ là thiếu dữ liệu.
+  const noTx1h = (market.buys1h ?? 0) + (market.sells1h ?? 0) === 0;
+  if (!noTx1h) need(market.bs >= cfg.minBs, `B/S 1h ${market.bs.toFixed(2)} yếu`);
   need(market.chg5m >= cfg.minChg5m, `giá 5p ${market.chg5m.toFixed(1)}%`);
 
   if (!wall) {
@@ -1522,8 +1532,22 @@ export function decide(
     return { status: 'SKIP', score: 0, fails, reasons, plan: null };
   }
   if (wall.authorities) {
-    if (cfg.requireNoFreeze) need(wall.authorities.freezeRevoked, 'còn quyền freezeAuthority');
-    if (cfg.requireNoMint) need(wall.authorities.mintRevoked, 'còn quyền mintAuthority');
+    if (cfg.requireNoFreeze) {
+      need(
+        wall.authorities.freezeRevoked,
+        wall.authorities.freezeUnknown
+          ? 'không đọc được quyền freezeAuthority'
+          : 'còn quyền freezeAuthority'
+      );
+    }
+    if (cfg.requireNoMint) {
+      need(
+        wall.authorities.mintRevoked,
+        wall.authorities.mintUnknown
+          ? 'không đọc được quyền mintAuthority'
+          : 'còn quyền mintAuthority'
+      );
+    }
   }
   if (wall.scanIncomplete) {
     fails.push(`binStep ${wall.binStep} quá nhỏ, vùng quét chỉ tới +${wall.coveredPct?.toFixed(1)}%`);
@@ -1576,7 +1600,7 @@ export function decide(
   };
   add(Math.min(20, wall.gapPct / 4), `khoảng trống +${wall.gapPct.toFixed(0)}%`);
   add(Math.min(15, Math.max(0, ((plan.rr ?? 0) - 1) * 10)), `RR ${plan.rr}`);
-  add(Math.min(15, Math.max(0, (market.bs - 1) * 15)), `B/S ${market.bs.toFixed(2)}`);
+  if (!noTx1h) add(Math.min(15, Math.max(0, (market.bs - 1) * 15)), `B/S ${market.bs.toFixed(2)}`);
   if (market.buyers1h >= 50) add(5, `${market.buyers1h} người mua 1h`);
   if ((wall.wallPct ?? 0) >= 2 && (wall.wallPct ?? 0) <= 30) add(5, `tường ${(wall.wallPct ?? 0).toFixed(1)}% supply`);
   else if ((wall.wallPct ?? 0) > 30) add(-5, `tường rất lớn ${(wall.wallPct ?? 0).toFixed(0)}%`);
@@ -1602,7 +1626,9 @@ export function decide(
     }
   }
   if (wall.authorities?.mintRevoked && wall.authorities?.freezeRevoked) add(3, 'đã revoke mint & freeze');
-  else if (wall.authorities && !wall.authorities.mintRevoked) add(-10, 'còn quyền mintAuthority');
+  else if (wall.authorities && !wall.authorities.mintRevoked) {
+    add(-10, wall.authorities.mintUnknown ? 'không đọc được quyền mintAuthority' : 'còn quyền mintAuthority');
+  }
   if (market.dexPaid) add(2, 'Dex Paid (Update Social)');
   if ((market.boostAmount ?? 0) > 0) add(2, `Dex Boost (${market.boostAmount})`);
   if (market.dexAd || market.dexBar) add(2, market.dexBar ? 'Dex Bar Paid' : 'Dex AD Paid');
@@ -2211,12 +2237,12 @@ async function fetchDexScreenerDiscovery(extraMints: string[] = []): Promise<{
   pairsByMint: Map<string, DsPairRaw[]>;
 }> {
   const tags = new Map<string, DexPaidTags>();
-  const priorityMints: string[] = [...extraMints];
+  const taggedMints: string[] = [];
   const pushTag = (mint: unknown, patch: DexPaidTags) => {
     const m = String(mint || '').trim();
     if (!m) return;
     tags.set(m, mergeTags(tags.get(m), patch));
-    priorityMints.push(m);
+    taggedMints.push(m);
   };
 
   const [
@@ -2298,7 +2324,22 @@ async function fetchDexScreenerDiscovery(extraMints: string[] = []): Promise<{
     }
   }
 
-  const uniqueMints = [...new Set(priorityMints)].slice(0, 180);
+  // Dành tối đa 80 slot cho Boost/Paid/Ad/CTO để ~500 pool Meteora/Raydium không đẩy rớt nhóm này.
+  const MAX_ENRICH_MINTS = 240;
+  const RESERVED_TAG_SLOTS = 80;
+  const uniqueTagged = [...new Set(taggedMints)];
+  const uniqueExtra = [...new Set(extraMints)];
+  const reservedTags = uniqueTagged.slice(0, RESERVED_TAG_SLOTS);
+  const picked = new Set<string>(reservedTags);
+  for (const m of uniqueExtra) {
+    if (picked.size >= MAX_ENRICH_MINTS) break;
+    picked.add(m);
+  }
+  for (const m of uniqueTagged.slice(RESERVED_TAG_SLOTS)) {
+    if (picked.size >= MAX_ENRICH_MINTS) break;
+    picked.add(m);
+  }
+  const uniqueMints = [...picked];
   const batches: string[][] = [];
   for (let i = 0; i < uniqueMints.length; i += 30) {
     batches.push(uniqueMints.slice(i, i + 30));
@@ -2615,11 +2656,12 @@ export async function evaluateMint(mint: string, { force = false } = {}): Promis
     wallPoolMeta && totalLiqAll > 0 ? sig((wallPoolMeta.liqUsd / totalLiqAll) * 100, 3) : null;
 
   let d = decide(market, best);
+  // getProgramAccounts tốn 10 credit/lần → chỉ trace khi kèo đáng theo dõi (tiết kiệm mạnh quota Helius free).
   const shouldTraceOwners =
     d.status === 'SIGNAL' ||
     d.status === 'WATCH' ||
-    (best.gapPct != null && best.gapPct > 0) ||
-    force;
+    force ||
+    (best.gapPct != null && best.gapPct >= runtimeCfg.minGapPct * 0.5 && (best.wallPct ?? 0) >= runtimeCfg.minWallPct * 0.5);
   if (
     best.dexType === 'meteora-dlmm' &&
     shouldTraceOwners &&
@@ -2681,36 +2723,83 @@ function passDiscoveryBounds(mc: number, liqUsd: number, ageMin: number | null, 
   return true;
 }
 
+let meteoraWarnAt = 0;
+
+// Chỉ fallback page_size về 60 khi Meteora từ chối tham số (HTTP 400/422), tránh nhân đôi request khi timeout/429.
+async function fetchMeteoraFeed(sortBy: string, page: number, tvlMin: number, pageSize: number): Promise<unknown[]> {
+  let lastErr: unknown;
+  const sizes = [...new Set([pageSize, 60])];
+  for (let i = 0; i < sizes.length; i++) {
+    const size = sizes[i];
+    try {
+      const res = (await fetchJson(
+        `https://dlmm.datapi.meteora.ag/pools?page=${page}&page_size=${size}&sort_by=${sortBy}&filter_by=tvl>=${tvlMin}`,
+        {},
+        10000
+      )) as { data?: unknown[] };
+      return Array.isArray(res?.data) ? res.data : [];
+    } catch (e: unknown) {
+      lastErr = e;
+      const status = (e as { status?: number })?.status;
+      if (i === 0 && (status === 400 || status === 422) && sizes.length > 1) {
+        continue;
+      }
+      break;
+    }
+  }
+  throw lastErr;
+}
+
 async function fetchMeteoraDlmmDiscovery(forceRefresh = false): Promise<ParsedGtPool[]> {
   if (!forceRefresh && state.meteoraRawCache.pools.length > 0 && Date.now() - state.meteoraRawCache.at < 45000) {
     return state.meteoraRawCache.pools;
   }
-  const [newRes, volRes] = await Promise.allSettled([
-    fetchJson(
-      'https://dlmm.datapi.meteora.ag/pools?page=1&page_size=60&sort_by=pool_created_at:desc&filter_by=tvl>=200',
-      {},
-      10000
-    ),
-    fetchJson(
-      'https://dlmm.datapi.meteora.ag/pools?page=1&page_size=60&sort_by=volume_1h:desc&filter_by=tvl>=200',
-      {},
-      10000
-    ),
-  ]);
+  const clampInt = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, Math.round(v) || lo));
+  const pageSize = clampInt(ENV_CFG.meteoraPageSize, 20, 100);
+  const newPages = clampInt(ENV_CFG.meteoraNewPages, 1, 4);
+  const volPages = clampInt(ENV_CFG.meteoraVolPages, 1, 6);
+  // Trang sâu chỉ lấy pool đủ TVL để còn khả năng qua bộ lọc LP (tránh rác), trang 1 "pool mới" giữ ngưỡng thấp để bắt sớm.
+  const tvlDeep = Math.max(200, Math.floor(runtimeCfg.minLiqUsd * 0.3));
+
+  // Xen kẽ pool mới ↔ volume cao để khi bị cắt (DexScreener enrich / cap RPC) vẫn giữ cả hai nhóm.
+  const jobs: Array<{ label: string; run: Promise<unknown[]> }> = [];
+  for (let pg = 1; pg <= Math.max(newPages, volPages); pg++) {
+    if (pg <= newPages) {
+      jobs.push({
+        label: `new#${pg}`,
+        run: fetchMeteoraFeed('pool_created_at:desc', pg, pg === 1 ? 200 : tvlDeep, pageSize),
+      });
+    }
+    if (pg <= volPages) {
+      jobs.push({ label: `vol#${pg}`, run: fetchMeteoraFeed('volume_1h:desc', pg, tvlDeep, pageSize) });
+    }
+  }
+  const settled = await Promise.allSettled(jobs.map((j) => j.run));
+
   const byAddr = new Map<string, ParsedGtPool>();
-  for (const r of [newRes, volRes]) {
-    if (r.status !== 'fulfilled' || !r.value || typeof r.value !== 'object') continue;
-    const rows = (r.value as { data?: unknown[] }).data ?? [];
-    for (const raw of rows) {
+  const failed: string[] = [];
+  settled.forEach((r, i) => {
+    if (r.status !== 'fulfilled') {
+      failed.push(jobs[i].label);
+      return;
+    }
+    for (const raw of r.value) {
       const p = parseMeteoraDlmmPool(raw);
       if (p && !byAddr.has(p.address)) byAddr.set(p.address, p);
     }
+  });
+  if (failed.length && Date.now() - meteoraWarnAt > 5 * 60000) {
+    meteoraWarnAt = Date.now();
+    log(`meteora discovery: feed lỗi [${failed.join(', ')}] · còn ${byAddr.size} pool`);
   }
+
   const pools = [...byAddr.values()];
   if (pools.length > 0) {
     state.meteoraRawCache = { at: Date.now(), pools };
+    return pools;
   }
-  return pools;
+  // Toàn bộ feed lỗi → dùng tạm cache cũ (tối đa 10 phút) thay vì trả về rỗng và làm mất phủ sóng Meteora.
+  return Date.now() - state.meteoraRawCache.at < 10 * 60000 ? state.meteoraRawCache.pools : [];
 }
 
 async function fetchRaydiumClmmDiscovery(forceRefresh = false): Promise<ParsedGtPool[]> {
@@ -5383,6 +5472,7 @@ export async function evaluateSidewaySignals(opts: { verifyOnChain?: boolean } =
   }
 
   // Optional batch ATA verification (1 credit per 50 positions!)
+  const verifiedThisPass = new Set<string>();
   if (opts.verifyOnChain) {
     const candidatesToVerify: SmartWalletPositionInternal[] = [];
     for (const positions of byMint.values()) {
@@ -5392,6 +5482,7 @@ export async function evaluateSidewaySignals(opts: { verifyOnChain?: boolean } =
     }
     if (candidatesToVerify.length > 0) {
       await batchVerifySmartPositions(candidatesToVerify);
+      for (const p of candidatesToVerify) verifiedThisPass.add(posKeyOf(p.wallet, p.mint));
     }
   }
 
@@ -5406,7 +5497,12 @@ export async function evaluateSidewaySignals(opts: { verifyOnChain?: boolean } =
       const lastAlert = state.smartSidewayAlertedAt.get(mint) || 0;
       const needsAlert = now - lastAlert >= SIDEWAY_ALERT_COOLDOWN_MS;
       if (needsAlert && conn && !isBudgetExhausted()) {
-        await batchVerifySmartPositions(positions);
+        const allVerifiedJustNow = positions.every((p) =>
+          verifiedThisPass.has(posKeyOf(p.wallet, p.mint))
+        );
+        if (!allVerifiedJustNow) {
+          await batchVerifySmartPositions(positions);
+        }
         const rechecked = evaluateSidewayPure(mint, positions, market, Date.now());
         if (!rechecked || rechecked.status !== 'CONFIRMED') {
           if (rechecked) nextSignals.set(mint, rechecked);
