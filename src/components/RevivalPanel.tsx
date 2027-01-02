@@ -129,7 +129,7 @@ export function RevivalPanel({
 
       {revivals.length > 0 && (
         <div className="px-3.5 sm:px-5 py-2 border-b border-slate-800/70 bg-amber-500/5 text-[11px] text-amber-200/90">
-          Lưu 7 ngày trên Supabase (đồng bộ mọi máy, không mất khi Render restart; tối đa 200 mã, ghi thưa 45p/lần để nhẹ gói Free). Coin cũ gắn Boost trả phí rất hay có bẫy xả ngược — luôn kiểm tra ví top và giữ SL chặt.
+          Lưu 7 ngày trên Supabase (đồng bộ mọi máy, không mất khi Render restart; tối đa 200 mã, ghi thưa 45p/lần). Khi chạm 7 ngày sẽ ưu tiên xoá 3 ngày cũ nhất để nhẹ gói Free. Coin cũ gắn Boost trả phí rất hay có bẫy xả ngược — luôn kiểm tra ví top và giữ SL chặt.
         </div>
       )}
 

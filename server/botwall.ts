@@ -322,11 +322,18 @@ interface DexTokenSnapshot {
 }
 
 const GAP_SAVE_TTL_MS = 3 * 24 * 3600000;
-const REVIVAL_SAVE_TTL_MS = 7 * 24 * 3600000;
+const SEVEN_DAY_RETENTION_MS = 7 * 24 * 3600000;
+const TRIM_OLDEST_SLICE_MS = 3 * 24 * 3600000;
+const REVIVAL_SAVE_TTL_MS = SEVEN_DAY_RETENTION_MS;
 const REVIVAL_SB_MIN_SYNC_MS = 45 * 60000;
 const REVIVAL_SB_UPGRADE_SYNC_MS = 10 * 60000;
 const REVIVAL_SB_MAX_PER_CYCLE = 8;
-const CAPTURE_STATS_TTL_MS = 24 * 3600000;
+const CAPTURE_STATS_TTL_MS = SEVEN_DAY_RETENTION_MS;
+const CAPTURE_STATS_MAX_ITEMS = 600;
+const CAPTURE_STATS_MAX_HITS = 120;
+const CAPTURE_STATS_SB_MIN_SYNC_MS = 45 * 60000;
+const CAPTURE_STATS_SB_BURST_SYNC_MS = 12 * 60000;
+const CAPTURE_STATS_SB_MAX_PER_CYCLE = 12;
 const MIN_DISCOVER_VOL_H1 = 300;
 
 interface CaptureStatInternal {
@@ -363,6 +370,9 @@ const state = {
   smartWalletHits: [] as SmartWalletHit[],
   smartWalletsLastScan: null as string | null,
   captureStats: new Map<string, CaptureStatInternal>(),
+  captureSbSyncedAt: new Map<string, { at: number; hitCount: number }>(),
+  captureSbDirty: new Set<string>(),
+  lastRollingTrimAt: { REVIVAL: 0, CAPSTAT: 0 },
   events: [] as WallEventRecord[],
   recentEvaluations: [] as RecentEvaluation[],
   mintCache: new Map<
@@ -508,6 +518,55 @@ function pruneMap<K, V>(map: Map<K, V>, maxSize: number, ttlMs: number, tsOf: (v
   }
 }
 
+function trimRolling7dMap<V>(
+  map: Map<string, V>,
+  maxSize: number,
+  tsOf: (v: V) => number,
+  now = Date.now(),
+  onDrop?: (key: string) => void
+): { trimmed: boolean; trimCutoff: number | null; dropped: number } {
+  let oldestTs = Infinity;
+  for (const v of map.values()) {
+    const ts = tsOf(v);
+    if (ts > 0 && ts < oldestTs) oldestTs = ts;
+  }
+  let trimmed = false;
+  let trimCutoff: number | null = null;
+  let dropped = 0;
+
+  if (oldestTs !== Infinity && now - oldestTs >= SEVEN_DAY_RETENTION_MS) {
+    // Reached 7 days: prioritize removing the oldest 3-day slice, keeping newest 4 days.
+    // Math.max also purges stale >7d rows after long downtime.
+    trimCutoff = Math.max(
+      now - (SEVEN_DAY_RETENTION_MS - TRIM_OLDEST_SLICE_MS),
+      oldestTs + TRIM_OLDEST_SLICE_MS
+    );
+    trimmed = true;
+    for (const [k, v] of map) {
+      const ts = tsOf(v);
+      if (ts <= 0 || ts <= trimCutoff) {
+        map.delete(k);
+        onDrop?.(k);
+        dropped++;
+      }
+    }
+  }
+
+  if (map.size > maxSize) {
+    // Evict by actual oldest timestamp, not Map insertion order.
+    const entries = [...map.entries()].sort((a, b) => tsOf(a[1]) - tsOf(b[1]));
+    const excess = map.size - maxSize;
+    for (let i = 0; i < excess; i++) {
+      const [k] = entries[i];
+      map.delete(k);
+      onDrop?.(k);
+      dropped++;
+    }
+  }
+
+  return { trimmed, trimCutoff, dropped };
+}
+
 function recordCaptureHit(
   c: {
     mint: string;
@@ -526,8 +585,8 @@ function recordCaptureHit(
   const hitAt = opts.hitAt ?? Date.now();
   const reason = opts.reason ?? 'discovery';
   if (!c.mint || (reason !== 'wall_eval' && c.vol1h < MIN_DISCOVER_VOL_H1)) return;
-  const cutoff24h = Date.now() - CAPTURE_STATS_TTL_MS;
-  if (hitAt < cutoff24h) return;
+  const cutoff7d = Date.now() - CAPTURE_STATS_TTL_MS;
+  if (hitAt < cutoff7d) return;
 
   const boost = c.boostAmount ?? 0;
   const paid = Boolean(c.dexPaid);
@@ -552,6 +611,7 @@ function recordCaptureHit(
       lastAt: hitAt,
       lastSeenAt: hitAt,
     });
+    if (reason !== 'hydrate') state.captureSbDirty.add(c.mint);
     return;
   }
 
@@ -561,7 +621,21 @@ function recordCaptureHit(
   if (c.vol1h > 0) existing.vol1h = c.vol1h;
   if (c.dex) existing.dex = c.dex;
   if (c.ageMin != null) existing.ageMin = c.ageMin;
-  existing.hits = existing.hits.filter((ts) => ts >= cutoff24h);
+  existing.hits = existing.hits.filter((ts) => ts >= cutoff7d);
+
+  if (reason === 'hydrate') {
+    const dup = existing.hits.some((ts) => Math.abs(ts - hitAt) < 60000);
+    if (!dup) {
+      existing.hits.push(hitAt);
+      existing.hits.sort((a, b) => a - b);
+      if (existing.hits.length > CAPTURE_STATS_MAX_HITS) {
+        existing.hits = existing.hits.slice(-CAPTURE_STATS_MAX_HITS);
+      }
+      existing.lastAt = Math.max(existing.lastAt, hitAt);
+      existing.lastSeenAt = Math.max(existing.lastSeenAt, hitAt);
+    }
+    return;
+  }
 
   const prevHit = existing.hits[existing.hits.length - 1] ?? 0;
   const sinceLastHit = hitAt - prevHit;
@@ -594,9 +668,13 @@ function recordCaptureHit(
 
   if (shouldCount) {
     existing.hits.push(hitAt);
+    if (existing.hits.length > CAPTURE_STATS_MAX_HITS) {
+      existing.hits = existing.hits.slice(-CAPTURE_STATS_MAX_HITS);
+    }
     existing.lastAt = Math.max(existing.lastAt, hitAt);
     if (c.mc > 0) existing.lastCountedMc = c.mc;
     if (c.vol1h > 0) existing.lastCountedVol1h = c.vol1h;
+    state.captureSbDirty.add(c.mint);
   }
 }
 
@@ -605,30 +683,36 @@ function buildCaptureStatsPayload(): CaptureStatsPayload {
   const c5m = now - 5 * 60000;
   const c1h = now - 3600000;
   const c6h = now - 6 * 3600000;
-  const c24h = now - CAPTURE_STATS_TTL_MS;
+  const c24h = now - 24 * 3600000;
+  const c7d = now - CAPTURE_STATS_TTL_MS;
 
   const windows = {
     m5: { cas: 0, pushes: 0 },
     h1: { cas: 0, pushes: 0 },
     h6: { cas: 0, pushes: 0 },
     h24: { cas: 0, pushes: 0 },
+    d7: { cas: 0, pushes: 0 },
   };
   const items: CaptureStatRecord[] = [];
 
   for (const [mint, entry] of state.captureStats) {
-    entry.hits = entry.hits.filter((ts) => ts >= c24h);
+    entry.hits = entry.hits.filter((ts) => ts >= c7d);
     if (!entry.hits.length) {
       state.captureStats.delete(mint);
+      state.captureSbSyncedAt.delete(mint);
+      state.captureSbDirty.delete(mint);
       continue;
     }
     let count5m = 0;
     let count1h = 0;
     let count6h = 0;
-    const count24h = entry.hits.length;
+    let count24h = 0;
+    const count7d = entry.hits.length;
     for (const ts of entry.hits) {
       if (ts >= c5m) count5m++;
       if (ts >= c1h) count1h++;
       if (ts >= c6h) count6h++;
+      if (ts >= c24h) count24h++;
     }
     if (count5m > 0) {
       windows.m5.cas++;
@@ -642,8 +726,12 @@ function buildCaptureStatsPayload(): CaptureStatsPayload {
       windows.h6.cas++;
       windows.h6.pushes += count6h;
     }
-    windows.h24.cas++;
-    windows.h24.pushes += count24h;
+    if (count24h > 0) {
+      windows.h24.cas++;
+      windows.h24.pushes += count24h;
+    }
+    windows.d7.cas++;
+    windows.d7.pushes += count7d;
 
     const ageMinNow =
       entry.ageMin != null ? entry.ageMin + Math.max(0, (now - entry.lastAt) / 60000) : null;
@@ -660,10 +748,11 @@ function buildCaptureStatsPayload(): CaptureStatsPayload {
       count1h,
       count6h,
       count24h,
+      count7d,
     });
   }
 
-  items.sort((a, b) => Date.parse(b.lastAt) - Date.parse(a.lastAt) || b.count24h - a.count24h);
+  items.sort((a, b) => Date.parse(b.lastAt) - Date.parse(a.lastAt) || b.count7d - a.count7d);
   return {
     windows,
     totalTracked: items.length,
@@ -671,20 +760,48 @@ function buildCaptureStatsPayload(): CaptureStatsPayload {
   };
 }
 
+function applyRollingTrim(now = Date.now()) {
+  const revTrim = trimRolling7dMap(
+    state.revivalSaved,
+    200,
+    (r) => Date.parse(r.updatedAt) || 0,
+    now,
+    (k) => state.revivalSbSyncedAt.delete(k)
+  );
+  if (revTrim.trimmed && revTrim.trimCutoff != null) {
+    void deleteRollingSliceOnSupabase('REVIVAL', revTrim.trimCutoff, now);
+  }
+
+  const capTrim = trimRolling7dMap(
+    state.captureStats,
+    CAPTURE_STATS_MAX_ITEMS,
+    (v) => v.lastAt,
+    now,
+    (k) => {
+      state.captureSbSyncedAt.delete(k);
+      state.captureSbDirty.delete(k);
+    }
+  );
+  if (capTrim.trimmed && capTrim.trimCutoff != null) {
+    void deleteRollingSliceOnSupabase('CAPSTAT', capTrim.trimCutoff, now);
+  }
+}
+
 function pruneState() {
+  const now = Date.now();
   pruneMap(state.seen, 2000, 6 * 3600000, (ts) => ts);
   pruneMap(state.seenNoWall, 2000, 6 * 3600000, (ts) => ts);
   pruneMap(state.alerted, 1000, 24 * 3600000, (ts) => ts);
   pruneMap(state.latest, 300, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
   pruneMap(state.gapSaved, 500, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
-  pruneMap(state.revivalSaved, 200, REVIVAL_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt) || 0);
+  applyRollingTrim(now);
   pruneMap(state.revivalHistory, 160, 6 * 3600000, (arr) => arr[arr.length - 1]?.at || 0);
   pruneMap(state.revivalSbSyncedAt, 250, REVIVAL_SAVE_TTL_MS, (v) => v.at);
+  pruneMap(state.captureSbSyncedAt, 700, CAPTURE_STATS_TTL_MS, (v) => v.at);
   pruneMap(state.paperTrades, 200, 7 * 24 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
   state.smartWalletHits = state.smartWalletHits
-    .filter((h) => Date.now() - (Date.parse(h.at) || 0) <= 12 * 3600000)
+    .filter((h) => now - (Date.parse(h.at) || 0) <= 12 * 3600000)
     .slice(0, 40);
-  pruneMap(state.captureStats, 600, CAPTURE_STATS_TTL_MS, (v) => v.lastAt);
   pruneMap(state.discoverRolling, 300, 4 * 3600000, (v) => v.seenAt);
   pruneMap(state.mintCache, 500, ENV_CFG.mintCacheMin * 60000, (v) => v.at);
   pruneMap(state.poolCache, 80, ENV_CFG.poolCacheMin * 60000, (v) => v.at);
@@ -696,22 +813,18 @@ function pruneState() {
     if (first === undefined) break;
     state.seenPools.delete(first);
   }
-  if (ENV_CFG.sbUrl && ENV_CFG.sbKey && Date.now() - state.lastSbCleanupAt > 30 * 60000) {
-    state.lastSbCleanupAt = Date.now();
-    const expiredCutoff = new Date(Date.now() - GAP_SAVE_TTL_MS).toISOString();
+  flushCaptureStatsToSupabase(now);
+  if (ENV_CFG.sbUrl && ENV_CFG.sbKey && now - state.lastSbCleanupAt > 30 * 60000) {
+    state.lastSbCleanupAt = now;
+    const expiredCutoff = new Date(now - GAP_SAVE_TTL_MS).toISOString();
     void sb(
       'DELETE',
       `wall_signals?status=eq.SKIP&updated_at=lt.${encodeURIComponent(expiredCutoff)}`,
       undefined,
       { Prefer: 'return=minimal' }
     ).catch((e: unknown) => log('dọn gap hết hạn Supabase lỗi:', (e as Error).message));
-    const revivalExpired = new Date(Date.now() - REVIVAL_SAVE_TTL_MS).toISOString();
-    void sb(
-      'DELETE',
-      `wall_signals?status=eq.REVIVAL&updated_at=lt.${encodeURIComponent(revivalExpired)}`,
-      undefined,
-      { Prefer: 'return=minimal' }
-    ).catch((e: unknown) => log('dọn hồi sinh hết hạn Supabase lỗi:', (e as Error).message));
+    void maybeTrimSupabaseRolling7d('REVIVAL', now);
+    void maybeTrimSupabaseRolling7d('CAPSTAT', now);
   }
 }
 
@@ -1532,6 +1645,123 @@ async function saveRevival(r: RevivalCandidate) {
   });
 }
 
+async function saveCaptureStat(entry: CaptureStatInternal) {
+  if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey) return;
+  const compactHits = entry.hits
+    .filter((ts) => Date.now() - ts <= CAPTURE_STATS_TTL_MS)
+    .slice(-CAPTURE_STATS_MAX_HITS);
+  if (!compactHits.length) return;
+  const payload: CaptureStatInternal = {
+    ...entry,
+    hits: compactHits,
+  };
+  const row = {
+    mint: `capstat:${entry.mint}`,
+    symbol: entry.symbol,
+    pool: null,
+    status: 'CAPSTAT',
+    score: compactHits.length,
+    market: payload,
+    reasons: [],
+    fails: [],
+    updated_at: new Date(entry.lastAt).toISOString(),
+  };
+  await sb('POST', 'wall_signals?on_conflict=mint', row, {
+    Prefer: 'resolution=merge-duplicates,return=minimal',
+  });
+}
+
+function flushCaptureStatsToSupabase(now = Date.now()) {
+  if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey || state.captureSbDirty.size === 0) return;
+  let written = 0;
+  for (const mint of [...state.captureSbDirty]) {
+    if (written >= CAPTURE_STATS_SB_MAX_PER_CYCLE) break;
+    const entry = state.captureStats.get(mint);
+    if (!entry || !entry.hits.length) {
+      state.captureSbDirty.delete(mint);
+      continue;
+    }
+    const prevSync = state.captureSbSyncedAt.get(mint);
+    const sinceSync = prevSync ? now - prevSync.at : Infinity;
+    const hitJump = prevSync ? entry.hits.length - prevSync.hitCount : entry.hits.length;
+    const shouldSync =
+      !prevSync ||
+      sinceSync >= CAPTURE_STATS_SB_MIN_SYNC_MS ||
+      (hitJump >= 3 && sinceSync >= CAPTURE_STATS_SB_BURST_SYNC_MS);
+    if (!shouldSync) continue;
+
+    state.captureSbDirty.delete(mint);
+    state.captureSbSyncedAt.set(mint, { at: now, hitCount: entry.hits.length });
+    written++;
+    void saveCaptureStat(entry).catch((e: unknown) => {
+      state.captureSbDirty.add(mint);
+      if (!prevSync) state.captureSbSyncedAt.delete(mint);
+      else state.captureSbSyncedAt.set(mint, prevSync);
+      log('saveCaptureStat lỗi:', (e as Error).message);
+    });
+  }
+}
+
+async function deleteRollingSliceOnSupabase(
+  status: 'REVIVAL' | 'CAPSTAT',
+  cutoffMs: number,
+  now = Date.now()
+) {
+  if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey) return;
+  // Avoid hammering DELETE repeatedly for the same trim event
+  if (now - state.lastRollingTrimAt[status] < 5 * 60000) return;
+  state.lastRollingTrimAt[status] = now;
+  const cutoffIso = new Date(cutoffMs).toISOString();
+  try {
+    await sb(
+      'DELETE',
+      `wall_signals?status=eq.${status}&updated_at=lte.${encodeURIComponent(cutoffIso)}`,
+      undefined,
+      { Prefer: 'return=minimal' }
+    );
+    log(`dọn 3 ngày cũ nhất Supabase (${status}) <= ${cutoffIso}`);
+  } catch (e: unknown) {
+    log(`dọn ${status} 3 ngày cũ nhất Supabase lỗi:`, (e as Error).message);
+  }
+}
+
+async function maybeTrimSupabaseRolling7d(status: 'REVIVAL' | 'CAPSTAT', now = Date.now()) {
+  if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey) return;
+  try {
+    const oldestRows = (await sb(
+      'GET',
+      `wall_signals?status=eq.${status}&select=updated_at&order=updated_at.asc&limit=1`
+    )) as Array<{ updated_at?: string }> | null;
+    const oldestIso = oldestRows?.[0]?.updated_at;
+    if (!oldestIso) return;
+    const oldestTs = Date.parse(oldestIso) || 0;
+    if (!oldestTs || now - oldestTs < SEVEN_DAY_RETENTION_MS) return;
+    const trimCutoff = Math.max(
+      now - (SEVEN_DAY_RETENTION_MS - TRIM_OLDEST_SLICE_MS),
+      oldestTs + TRIM_OLDEST_SLICE_MS
+    );
+    if (status === 'REVIVAL') {
+      for (const [k, v] of state.revivalSaved) {
+        if ((Date.parse(v.updatedAt) || 0) <= trimCutoff) {
+          state.revivalSaved.delete(k);
+          state.revivalSbSyncedAt.delete(k);
+        }
+      }
+    } else {
+      for (const [k, v] of state.captureStats) {
+        if (v.lastAt <= trimCutoff) {
+          state.captureStats.delete(k);
+          state.captureSbSyncedAt.delete(k);
+          state.captureSbDirty.delete(k);
+        }
+      }
+    }
+    await deleteRollingSliceOnSupabase(status, trimCutoff, now);
+  } catch (e: unknown) {
+    log(`kiểm tra 7 ngày Supabase (${status}) lỗi:`, (e as Error).message);
+  }
+}
+
 async function updateSignalStatus(mint: string, status: SignalStatus) {
   const existing = state.latest.get(mint);
   if (existing) {
@@ -1670,10 +1900,59 @@ export async function hydrateFromSupabase() {
       }
     }
 
+    const capStatCutoff = new Date(Date.now() - CAPTURE_STATS_TTL_MS).toISOString();
+    const capStatRows = (await sb(
+      'GET',
+      `wall_signals?status=eq.CAPSTAT&updated_at=gte.${encodeURIComponent(capStatCutoff)}&order=updated_at.desc&limit=${CAPTURE_STATS_MAX_ITEMS}`
+    )) as Array<Record<string, unknown>> | null;
+    if (Array.isArray(capStatRows)) {
+      let loadedCapStats = 0;
+      const cutoff7d = Date.now() - CAPTURE_STATS_TTL_MS;
+      for (const row of capStatRows) {
+        const entry = row.market as CaptureStatInternal | undefined;
+        if (!entry || typeof entry !== 'object' || !entry.mint || !Array.isArray(entry.hits)) continue;
+        const cleanHits = entry.hits
+          .map((t) => Number(t))
+          .filter((t) => Number.isFinite(t) && t >= cutoff7d)
+          .sort((a, b) => a - b)
+          .slice(-CAPTURE_STATS_MAX_HITS);
+        if (!cleanHits.length) continue;
+        if (!state.captureStats.has(entry.mint)) {
+          const lastAt = Number(entry.lastAt) || cleanHits[cleanHits.length - 1];
+          state.captureStats.set(entry.mint, {
+            mint: entry.mint,
+            symbol: String(entry.symbol || entry.mint.slice(0, 6)),
+            mc: Number(entry.mc) || 0,
+            liqUsd: Number(entry.liqUsd) || 0,
+            vol1h: Number(entry.vol1h) || 0,
+            dex: String(entry.dex || ''),
+            ageMin: entry.ageMin != null ? Number(entry.ageMin) : null,
+            boostAmount: Number(entry.boostAmount) || 0,
+            dexPaid: Boolean(entry.dexPaid),
+            dexAd: Boolean(entry.dexAd),
+            lastCountedMc: Number(entry.lastCountedMc) || Number(entry.mc) || 0,
+            lastCountedVol1h: Number(entry.lastCountedVol1h) || Number(entry.vol1h) || 0,
+            hits: cleanHits,
+            lastAt,
+            lastSeenAt: Number(entry.lastSeenAt) || lastAt,
+          });
+          const syncAt = Date.parse(String(row.updated_at || '')) || lastAt;
+          state.captureSbSyncedAt.set(entry.mint, {
+            at: syncAt,
+            hitCount: cleanHits.length,
+          });
+          loadedCapStats++;
+        }
+      }
+      if (loadedCapStats > 0) {
+        log(`hydrate: khôi phục ${loadedCapStats} CA Thống kê (7 ngày) từ Supabase`);
+      }
+    }
+
     const gapCutoff = new Date(Date.now() - GAP_SAVE_TTL_MS).toISOString();
     const recentRows = (await sb(
       'GET',
-      `wall_signals?status=neq.REVIVAL&updated_at=gte.${encodeURIComponent(gapCutoff)}&order=updated_at.desc&limit=200`
+      `wall_signals?status=not.in.(REVIVAL,CAPSTAT)&updated_at=gte.${encodeURIComponent(gapCutoff)}&order=updated_at.desc&limit=200`
     )) as Array<Record<string, unknown>> | null;
     if (Array.isArray(recentRows)) {
       for (const row of recentRows) {
@@ -1731,6 +2010,10 @@ export async function hydrateFromSupabase() {
         log(`hydrate: khôi phục ${loadedRevivals} ca Hồi sinh (7 ngày) từ Supabase`);
       }
     }
+
+    applyRollingTrim(Date.now());
+    void maybeTrimSupabaseRolling7d('REVIVAL', Date.now());
+    void maybeTrimSupabaseRolling7d('CAPSTAT', Date.now());
 
     const evtRows = (await sb(
       'GET',
@@ -2642,6 +2925,7 @@ export async function discoverLiveFeed(forceRefresh = false): Promise<DiscoverCa
       { hitAt: now, reason: 'discovery' }
     );
   }
+  flushCaptureStatsToSupabase(now);
 
   // Merge recently discovered quality CAs (last 4h) that still match MC/LP/Vol bounds so narrow MC windows keep 20-40+ CAs
   const mergedMap = new Map<string, DiscoverCandidate>();
@@ -2780,7 +3064,16 @@ function recordRevivalsFromPools(
       }
     }
   }
-  pruneMap(state.revivalSaved, 200, REVIVAL_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt) || 0);
+  const revTrim = trimRolling7dMap(
+    state.revivalSaved,
+    200,
+    (r) => Date.parse(r.updatedAt) || 0,
+    now,
+    (k) => state.revivalSbSyncedAt.delete(k)
+  );
+  if (revTrim.trimmed && revTrim.trimCutoff != null) {
+    void deleteRollingSliceOnSupabase('REVIVAL', revTrim.trimCutoff, now);
+  }
   pruneMap(state.revivalHistory, 160, 6 * 3600000, (arr) => arr[arr.length - 1]?.at || 0);
   pruneMap(state.revivalSbSyncedAt, 250, REVIVAL_SAVE_TTL_MS, (v) => v.at);
   pruneMap(state.paperTrades, 200, 7 * 24 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
@@ -3232,6 +3525,7 @@ async function discoverForScan() {
       { hitAt: now, reason: 'discovery' }
     );
   }
+  flushCaptureStatsToSupabase(now);
 
   return [...cands.values()]
     .filter((c) => {

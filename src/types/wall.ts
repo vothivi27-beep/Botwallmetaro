@@ -226,6 +226,7 @@ export interface CaptureStatRecord {
   count1h: number;
   count6h: number;
   count24h: number;
+  count7d: number;
 }
 
 export interface CaptureWindowSummary {
@@ -239,6 +240,7 @@ export interface CaptureStatsPayload {
     h1: CaptureWindowSummary;
     h6: CaptureWindowSummary;
     h24: CaptureWindowSummary;
+    d7: CaptureWindowSummary;
   };
   totalTracked: number;
   items: CaptureStatRecord[];

@@ -10,13 +10,14 @@ interface CaptureStatsPanelProps {
   refreshing?: boolean;
 }
 
-type WindowFilter = '5m' | '1h' | '6h' | '24h' | 'ALL';
+type WindowFilter = '5m' | '1h' | '6h' | '24h' | '7d' | 'ALL';
 
 function countForWindow(item: CaptureStatRecord, win: WindowFilter): number {
   if (win === '5m') return item.count5m;
   if (win === '1h') return item.count1h;
   if (win === '6h') return item.count6h;
-  return item.count24h;
+  if (win === '24h') return item.count24h;
+  return item.count7d;
 }
 
 export function CaptureStatsPanel({
@@ -34,11 +35,12 @@ export function CaptureStatsPanel({
     h1: { cas: 0, pushes: 0 },
     h6: { cas: 0, pushes: 0 },
     h24: { cas: 0, pushes: 0 },
+    d7: { cas: 0, pushes: 0 },
   };
 
   const filtered = useMemo(() => {
     const list =
-      windowFilter === 'ALL' || windowFilter === '24h'
+      windowFilter === 'ALL' || windowFilter === '7d'
         ? items
         : items.filter((it) => countForWindow(it, windowFilter) > 0);
     return [...list].sort(
@@ -85,6 +87,10 @@ export function CaptureStatsPanel({
 
       {!collapsed && (
         <div className="p-3.5 sm:p-5 space-y-4">
+          <div className="px-3 py-2 rounded-lg border border-slate-800/80 bg-slate-950/50 text-[11px] text-slate-400">
+            Lưu 7 ngày trên Supabase (đồng bộ mọi máy, không mất khi Render restart; tối đa 600 mã, ghi thưa 45p/lần). Khi chạm 7 ngày sẽ ưu tiên xoá 3 ngày cũ nhất để nhẹ gói Free.
+          </div>
+
           {/* 2x2 KPI Summary Cards */}
           <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
             {(
@@ -132,6 +138,7 @@ export function CaptureStatsPanel({
                 ['1h', '1 giờ'],
                 ['6h', '6 giờ'],
                 ['24h', '24 giờ'],
+                ['7d', `7 ngày (${windows.d7.cas})`],
                 ['ALL', `Tất cả (${items.length})`],
               ] as const
             ).map(([key, label]) => {
@@ -154,31 +161,32 @@ export function CaptureStatsPanel({
           </div>
 
           <div className="text-xs font-mono text-slate-400 tabular-nums">
-            Hiển thị {activeTotalCount} CA được hệ thống bắt thông tin (Vol 1h ≥ $300)
+            Hiển thị {activeTotalCount} CA được hệ thống bắt thông tin (Vol 1h ≥ $300 · tổng lưu {windows.d7.cas} CA / {windows.d7.pushes} lần đẩy)
           </div>
 
-          {/* Frequency Matrix Table (5p | 1h | 6h | 24h) */}
+          {/* Frequency Matrix Table (5p | 1h | 6h | 24h | 7d) */}
           {filtered.length === 0 ? (
             <div className="border border-slate-800/80 rounded-lg p-6 text-center text-xs text-slate-400">
               {items.length === 0
-                ? 'Chưa ghi nhận CA nào trong khung 24h. Bấm Cào mới hoặc chờ vòng quét nền.'
-                : 'Chưa có CA nào xuất hiện trong khung thời gian này. Hãy chọn 24 giờ hoặc Tất cả.'}
+                ? 'Chưa ghi nhận CA nào trong 7 ngày qua. Bấm Cào mới hoặc chờ vòng quét nền.'
+                : 'Chưa có CA nào xuất hiện trong khung thời gian này. Hãy chọn 24 giờ, 7 ngày hoặc Tất cả.'}
             </div>
           ) : (
             <div className="border border-slate-800/80 rounded-lg overflow-hidden bg-slate-950/40">
-              <div className="grid grid-cols-[minmax(0,1fr)_34px_34px_34px_38px] sm:grid-cols-[minmax(0,1fr)_48px_48px_48px_52px] items-center px-3 py-2.5 border-b border-slate-800/80 text-[11px] sm:text-xs font-mono text-slate-400">
+              <div className="grid grid-cols-[minmax(0,1fr)_28px_28px_28px_32px_32px] sm:grid-cols-[minmax(0,1fr)_44px_44px_44px_48px_48px] items-center px-3 py-2.5 border-b border-slate-800/80 text-[11px] sm:text-xs font-mono text-slate-400">
                 <span>Token / CA</span>
                 <span className={`text-right ${windowFilter === '5m' ? 'text-emerald-400' : ''}`}>5p</span>
                 <span className={`text-right ${windowFilter === '1h' ? 'text-emerald-400' : ''}`}>1h</span>
                 <span className={`text-right ${windowFilter === '6h' ? 'text-emerald-400' : ''}`}>6h</span>
-                <span className={`text-right ${windowFilter === '24h' || windowFilter === 'ALL' ? 'text-emerald-400' : ''}`}>24h</span>
+                <span className={`text-right ${windowFilter === '24h' ? 'text-emerald-400' : ''}`}>24h</span>
+                <span className={`text-right ${windowFilter === '7d' || windowFilter === 'ALL' ? 'text-emerald-400' : ''}`}>7d</span>
               </div>
 
               <div className="divide-y divide-slate-800/70">
                 {filtered.map((item) => {
                   const numCls = (val: number, col: WindowFilter) => {
                     if (val <= 0) return 'text-slate-600';
-                    if (windowFilter === col || (windowFilter === 'ALL' && col === '24h')) {
+                    if (windowFilter === col || (windowFilter === 'ALL' && col === '7d')) {
                       return 'text-emerald-400 font-semibold';
                     }
                     return 'text-slate-100 font-medium';
@@ -187,7 +195,7 @@ export function CaptureStatsPanel({
                     <div
                       key={item.mint}
                       onClick={() => onInspectMint(item.mint)}
-                      className="grid grid-cols-[minmax(0,1fr)_34px_34px_34px_38px] sm:grid-cols-[minmax(0,1fr)_48px_48px_48px_52px] items-center px-3 py-2.5 hover:bg-slate-800/40 active:bg-slate-800/50 transition-colors cursor-pointer"
+                      className="grid grid-cols-[minmax(0,1fr)_28px_28px_28px_32px_32px] sm:grid-cols-[minmax(0,1fr)_44px_44px_44px_48px_48px] items-center px-3 py-2.5 hover:bg-slate-800/40 active:bg-slate-800/50 transition-colors cursor-pointer"
                     >
                       <div className="min-w-0 pr-2">
                         <div className="flex items-center gap-1.5 min-w-0">
@@ -224,6 +232,9 @@ export function CaptureStatsPanel({
                       </span>
                       <span className={`text-right text-xs sm:text-sm font-mono tabular-nums ${numCls(item.count24h, '24h')}`}>
                         {item.count24h}
+                      </span>
+                      <span className={`text-right text-xs sm:text-sm font-mono tabular-nums ${numCls(item.count7d, '7d')}`}>
+                        {item.count7d}
                       </span>
                     </div>
                   );
