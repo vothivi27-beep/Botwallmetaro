@@ -322,6 +322,10 @@ interface DexTokenSnapshot {
 }
 
 const GAP_SAVE_TTL_MS = 3 * 24 * 3600000;
+const REVIVAL_SAVE_TTL_MS = 7 * 24 * 3600000;
+const REVIVAL_SB_MIN_SYNC_MS = 45 * 60000;
+const REVIVAL_SB_UPGRADE_SYNC_MS = 10 * 60000;
+const REVIVAL_SB_MAX_PER_CYCLE = 8;
 const CAPTURE_STATS_TTL_MS = 24 * 3600000;
 const MIN_DISCOVER_VOL_H1 = 300;
 
@@ -353,6 +357,7 @@ const state = {
   gapSaved: new Map<string, WallSignalRecord>(),
   revivalSaved: new Map<string, RevivalCandidate>(),
   revivalHistory: new Map<string, Array<{ at: number; priceUsd: number; vol5m: number }>>(),
+  revivalSbSyncedAt: new Map<string, { at: number; stage: RevivalStage; score: number }>(),
   paperTrades: new Map<string, PaperTradeRecord>(),
   smartWallets: new Map<string, SmartWalletEntry & { seenSigs: Set<string>; lastCheckedMs: number }>(),
   smartWalletHits: [] as SmartWalletHit[],
@@ -672,8 +677,9 @@ function pruneState() {
   pruneMap(state.alerted, 1000, 24 * 3600000, (ts) => ts);
   pruneMap(state.latest, 300, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
   pruneMap(state.gapSaved, 500, GAP_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt || r.at || '') || 0);
-  pruneMap(state.revivalSaved, 80, 6 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
+  pruneMap(state.revivalSaved, 200, REVIVAL_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt) || 0);
   pruneMap(state.revivalHistory, 160, 6 * 3600000, (arr) => arr[arr.length - 1]?.at || 0);
+  pruneMap(state.revivalSbSyncedAt, 250, REVIVAL_SAVE_TTL_MS, (v) => v.at);
   pruneMap(state.paperTrades, 200, 7 * 24 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
   state.smartWalletHits = state.smartWalletHits
     .filter((h) => Date.now() - (Date.parse(h.at) || 0) <= 12 * 3600000)
@@ -699,6 +705,13 @@ function pruneState() {
       undefined,
       { Prefer: 'return=minimal' }
     ).catch((e: unknown) => log('dọn gap hết hạn Supabase lỗi:', (e as Error).message));
+    const revivalExpired = new Date(Date.now() - REVIVAL_SAVE_TTL_MS).toISOString();
+    void sb(
+      'DELETE',
+      `wall_signals?status=eq.REVIVAL&updated_at=lt.${encodeURIComponent(revivalExpired)}`,
+      undefined,
+      { Prefer: 'return=minimal' }
+    ).catch((e: unknown) => log('dọn hồi sinh hết hạn Supabase lỗi:', (e as Error).message));
   }
 }
 
@@ -1501,6 +1514,24 @@ async function saveSignal(r: WallSignalRecord) {
   });
 }
 
+async function saveRevival(r: RevivalCandidate) {
+  if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey) return;
+  const row = {
+    mint: `revival:${r.mint}`,
+    symbol: r.symbol,
+    pool: r.poolAddress ?? null,
+    status: 'REVIVAL',
+    score: r.score,
+    market: r,
+    reasons: r.reasons ?? [],
+    fails: r.warnings ?? [],
+    updated_at: r.updatedAt || new Date().toISOString(),
+  };
+  await sb('POST', 'wall_signals?on_conflict=mint', row, {
+    Prefer: 'resolution=merge-duplicates,return=minimal',
+  });
+}
+
 async function updateSignalStatus(mint: string, status: SignalStatus) {
   const existing = state.latest.get(mint);
   if (existing) {
@@ -1642,7 +1673,7 @@ export async function hydrateFromSupabase() {
     const gapCutoff = new Date(Date.now() - GAP_SAVE_TTL_MS).toISOString();
     const recentRows = (await sb(
       'GET',
-      `wall_signals?updated_at=gte.${encodeURIComponent(gapCutoff)}&order=updated_at.desc&limit=200`
+      `wall_signals?status=neq.REVIVAL&updated_at=gte.${encodeURIComponent(gapCutoff)}&order=updated_at.desc&limit=200`
     )) as Array<Record<string, unknown>> | null;
     if (Array.isArray(recentRows)) {
       for (const row of recentRows) {
@@ -1672,6 +1703,32 @@ export async function hydrateFromSupabase() {
             { hitAt: ts, reason: 'hydrate' }
           );
         }
+      }
+    }
+
+    const revivalCutoff = new Date(Date.now() - REVIVAL_SAVE_TTL_MS).toISOString();
+    const revivalRows = (await sb(
+      'GET',
+      `wall_signals?status=eq.REVIVAL&updated_at=gte.${encodeURIComponent(revivalCutoff)}&order=updated_at.desc&limit=200`
+    )) as Array<Record<string, unknown>> | null;
+    if (Array.isArray(revivalRows)) {
+      let loadedRevivals = 0;
+      for (const row of revivalRows) {
+        const cand = row.market as RevivalCandidate | undefined;
+        if (!cand || typeof cand !== 'object' || !cand.mint || !cand.stage) continue;
+        if (!state.revivalSaved.has(cand.mint)) {
+          state.revivalSaved.set(cand.mint, cand);
+          const syncAt = Date.parse(String(row.updated_at || cand.updatedAt || '')) || Date.now();
+          state.revivalSbSyncedAt.set(cand.mint, {
+            at: syncAt,
+            stage: cand.stage,
+            score: cand.score ?? 0,
+          });
+          loadedRevivals++;
+        }
+      }
+      if (loadedRevivals > 0) {
+        log(`hydrate: khôi phục ${loadedRevivals} ca Hồi sinh (7 ngày) từ Supabase`);
       }
     }
 
@@ -2666,6 +2723,7 @@ function recordRevivalsFromPools(
   for (const pairs of ds.pairsByMint.values()) {
     for (const raw of pairs) track(dsPairToPool(raw));
   }
+  let pendingSbWrites = 0;
   for (const [mint, mainPool] of bestPoolByMint) {
     if (mainPool.priceUsd > 0) {
       updatePaperTradesForMint(mint, mainPool.priceUsd, now);
@@ -2682,6 +2740,28 @@ function recordRevivalsFromPools(
     );
     if (evalRevival) {
       state.revivalSaved.set(mint, evalRevival);
+      if (ENV_CFG.sbUrl && ENV_CFG.sbKey) {
+        const prevSync = state.revivalSbSyncedAt.get(mint);
+        const sinceSync = prevSync ? now - prevSync.at : Infinity;
+        const upgradedToEarly = prevSync && prevSync.stage !== 'EARLY' && evalRevival.stage === 'EARLY';
+        const scoreJumped = prevSync && evalRevival.score - prevSync.score >= 10;
+        const shouldSync =
+          !prevSync ||
+          sinceSync >= REVIVAL_SB_MIN_SYNC_MS ||
+          ((upgradedToEarly || scoreJumped) && sinceSync >= REVIVAL_SB_UPGRADE_SYNC_MS);
+        if (shouldSync && pendingSbWrites < REVIVAL_SB_MAX_PER_CYCLE) {
+          pendingSbWrites++;
+          state.revivalSbSyncedAt.set(mint, {
+            at: now,
+            stage: evalRevival.stage,
+            score: evalRevival.score,
+          });
+          void saveRevival(evalRevival).catch((e: unknown) => {
+            state.revivalSbSyncedAt.delete(mint);
+            log('saveRevival lỗi:', (e as Error).message);
+          });
+        }
+      }
       if (
         evalRevival.stage === 'EARLY' &&
         evalRevival.score >= 60 &&
@@ -2700,8 +2780,9 @@ function recordRevivalsFromPools(
       }
     }
   }
-  pruneMap(state.revivalSaved, 80, 6 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
+  pruneMap(state.revivalSaved, 200, REVIVAL_SAVE_TTL_MS, (r) => Date.parse(r.updatedAt) || 0);
   pruneMap(state.revivalHistory, 160, 6 * 3600000, (arr) => arr[arr.length - 1]?.at || 0);
+  pruneMap(state.revivalSbSyncedAt, 250, REVIVAL_SAVE_TTL_MS, (v) => v.at);
   pruneMap(state.paperTrades, 200, 7 * 24 * 3600000, (r) => Date.parse(r.updatedAt) || 0);
 }
 
@@ -3595,7 +3676,7 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
               (b.m5VsBaseline ?? 0) - (a.m5VsBaseline ?? 0)
             );
           })
-          .slice(0, 40)
+          .slice(0, 80)
           .map((item) => {
             const hits = hitsByMint.get(item.mint);
             return hits?.length ? { ...item, smartWalletHits: hits } : item;
