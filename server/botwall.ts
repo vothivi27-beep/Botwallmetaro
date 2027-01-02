@@ -25,8 +25,13 @@ import type {
   RevivalStage,
   RuntimeFilterConfig,
   SignalStatus,
+  SmartPositionStatus,
+  SmartSidewayHolder,
+  SmartSidewaySignal,
+  SmartWalletAction,
   SmartWalletEntry,
   SmartWalletHit,
+  SmartWebhookStatus,
   TradePlan,
   WallAnalysis,
   WallEventRecord,
@@ -119,6 +124,9 @@ export const ENV_CFG = {
   tgToken: cleanEnv(E.TELEGRAM_BOT_TOKEN),
   tgChat: cleanEnv(E.TELEGRAM_CHAT_ID),
   checkKey: cleanEnv(E.CHECK_KEY),
+  heliusWebhookSecret: cleanEnv(E.HELIUS_WEBHOOK_SECRET),
+  heliusApiKey: cleanEnv(E.HELIUS_API_KEY),
+  publicAppUrl: normalizeHttpUrl(E.PUBLIC_APP_URL, 'PUBLIC_APP_URL').url,
 };
 
 export const runtimeCfg: RuntimeFilterConfig = {
@@ -366,13 +374,31 @@ const state = {
   revivalHistory: new Map<string, Array<{ at: number; priceUsd: number; vol5m: number }>>(),
   revivalSbSyncedAt: new Map<string, { at: number; stage: RevivalStage; score: number }>(),
   paperTrades: new Map<string, PaperTradeRecord>(),
-  smartWallets: new Map<string, SmartWalletEntry & { seenSigs: Set<string>; lastCheckedMs: number }>(),
+  smartWallets: new Map<string, SmartWalletInternal>(),
   smartWalletHits: [] as SmartWalletHit[],
+  smartPositions: new Map<string, SmartWalletPositionInternal>(),
+  smartPosSbDirty: new Set<string>(),
+  smartPosSbSyncedAt: new Map<string, number>(),
+  smartLinkedPairs: new Set<string>(), // canonical "addrA|addrB" sorted
+  smartSidewaySignals: new Map<string, SmartSidewaySignal>(),
+  smartSidewayAlertedAt: new Map<string, number>(),
+  smartSidewayExitAlertedAt: new Map<string, number>(),
+  smartWebhook: {
+    dayKey: utcDay(),
+    webhookId: null as string | null,
+    webhookAddressCount: 0,
+    lastEventAt: null as string | null,
+    lastSyncedAt: null as string | null,
+    lastVerifyAt: null as string | null,
+    eventsToday: 0,
+    lastError: null as string | null,
+    processedSigs: new Set<string>(),
+  },
   smartWalletsLastScan: null as string | null,
   captureStats: new Map<string, CaptureStatInternal>(),
   captureSbSyncedAt: new Map<string, { at: number; hitCount: number }>(),
   captureSbDirty: new Set<string>(),
-  lastRollingTrimAt: { REVIVAL: 0, CAPSTAT: 0 },
+  lastRollingTrimAt: { REVIVAL: 0, CAPSTAT: 0, SM_POS: 0 },
   events: [] as WallEventRecord[],
   recentEvaluations: [] as RecentEvaluation[],
   mintCache: new Map<
@@ -785,6 +811,20 @@ function applyRollingTrim(now = Date.now()) {
   if (capTrim.trimmed && capTrim.trimCutoff != null) {
     void deleteRollingSliceOnSupabase('CAPSTAT', capTrim.trimCutoff, now);
   }
+
+  const smPosTrim = trimRolling7dMap(
+    state.smartPositions,
+    SMART_POS_MAX_ITEMS,
+    (p) => p.updatedAtMs,
+    now,
+    (k) => {
+      state.smartPosSbSyncedAt.delete(k);
+      state.smartPosSbDirty.delete(k);
+    }
+  );
+  if (smPosTrim.trimmed && smPosTrim.trimCutoff != null) {
+    void deleteRollingSliceOnSupabase('SM_POS', smPosTrim.trimCutoff, now);
+  }
 }
 
 function pruneState() {
@@ -814,6 +854,7 @@ function pruneState() {
     state.seenPools.delete(first);
   }
   flushCaptureStatsToSupabase(now);
+  flushSmartPositionsToSupabase(now);
   if (ENV_CFG.sbUrl && ENV_CFG.sbKey && now - state.lastSbCleanupAt > 30 * 60000) {
     state.lastSbCleanupAt = now;
     const expiredCutoff = new Date(now - GAP_SAVE_TTL_MS).toISOString();
@@ -825,6 +866,7 @@ function pruneState() {
     ).catch((e: unknown) => log('dọn gap hết hạn Supabase lỗi:', (e as Error).message));
     void maybeTrimSupabaseRolling7d('REVIVAL', now);
     void maybeTrimSupabaseRolling7d('CAPSTAT', now);
+    void maybeTrimSupabaseRolling7d('SM_POS', now);
   }
 }
 
@@ -1703,7 +1745,7 @@ function flushCaptureStatsToSupabase(now = Date.now()) {
 }
 
 async function deleteRollingSliceOnSupabase(
-  status: 'REVIVAL' | 'CAPSTAT',
+  status: 'REVIVAL' | 'CAPSTAT' | 'SM_POS',
   cutoffMs: number,
   now = Date.now()
 ) {
@@ -1725,7 +1767,10 @@ async function deleteRollingSliceOnSupabase(
   }
 }
 
-async function maybeTrimSupabaseRolling7d(status: 'REVIVAL' | 'CAPSTAT', now = Date.now()) {
+async function maybeTrimSupabaseRolling7d(
+  status: 'REVIVAL' | 'CAPSTAT' | 'SM_POS',
+  now = Date.now()
+) {
   if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey) return;
   try {
     const oldestRows = (await sb(
@@ -1747,12 +1792,20 @@ async function maybeTrimSupabaseRolling7d(status: 'REVIVAL' | 'CAPSTAT', now = D
           state.revivalSbSyncedAt.delete(k);
         }
       }
-    } else {
+    } else if (status === 'CAPSTAT') {
       for (const [k, v] of state.captureStats) {
         if (v.lastAt <= trimCutoff) {
           state.captureStats.delete(k);
           state.captureSbSyncedAt.delete(k);
           state.captureSbDirty.delete(k);
+        }
+      }
+    } else {
+      for (const [k, v] of state.smartPositions) {
+        if (v.updatedAtMs <= trimCutoff) {
+          state.smartPositions.delete(k);
+          state.smartPosSbSyncedAt.delete(k);
+          state.smartPosSbDirty.delete(k);
         }
       }
     }
@@ -1952,7 +2005,7 @@ export async function hydrateFromSupabase() {
     const gapCutoff = new Date(Date.now() - GAP_SAVE_TTL_MS).toISOString();
     const recentRows = (await sb(
       'GET',
-      `wall_signals?status=not.in.(REVIVAL,CAPSTAT)&updated_at=gte.${encodeURIComponent(gapCutoff)}&order=updated_at.desc&limit=200`
+      `wall_signals?status=not.in.(REVIVAL,CAPSTAT,SM_CONFIG,SM_POS)&updated_at=gte.${encodeURIComponent(gapCutoff)}&order=updated_at.desc&limit=200`
     )) as Array<Record<string, unknown>> | null;
     if (Array.isArray(recentRows)) {
       for (const row of recentRows) {
@@ -2011,9 +2064,12 @@ export async function hydrateFromSupabase() {
       }
     }
 
+    await hydrateSmartWalletsFromSupabase();
+
     applyRollingTrim(Date.now());
     void maybeTrimSupabaseRolling7d('REVIVAL', Date.now());
     void maybeTrimSupabaseRolling7d('CAPSTAT', Date.now());
+    void maybeTrimSupabaseRolling7d('SM_POS', Date.now());
 
     const evtRows = (await sb(
       'GET',
@@ -3978,8 +4034,10 @@ export function getOverviewPayload(authenticated: boolean): OverviewResponse {
       : [],
     paperSummary: canReadData ? buildPaperSummary() : undefined,
     smartWallets: canReadData ? getSmartWalletsPayload().wallets : [],
-    smartWalletHits: canReadData ? state.smartWalletHits.slice(0, 30) : [],
+    smartWalletHits: canReadData ? state.smartWalletHits.slice(0, 40) : [],
     smartWalletsLastScan: canReadData ? state.smartWalletsLastScan : null,
+    sidewaySignals: canReadData ? getSmartWalletsPayload().sidewaySignals : [],
+    smartWebhookStatus: canReadData ? getSmartWalletsPayload().webhookStatus : undefined,
     watching: canReadData
       ? [...state.watch.values()].map((w) => ({ ...w, flags: [...w.flags] }))
       : [],
@@ -4102,19 +4160,363 @@ function buildPaperSummary(): PaperSummary {
   };
 }
 
-// ──────────────── #4 SMART WALLET WATCH (MAX 5 VÍ, SIÊU NHẸ) ────────────────
-const MAX_SMART_WALLETS = 5;
-const SMART_WALLET_COOLDOWN_MS = 5 * 60 * 1000; // 5 phút/ví
-const STABLE_MINTS = new Set([
-  'So11111111111111111111111111111111111111112',
-  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
-]);
+// ──────────────── #4 SMART WALLET WATCH (30 VÍ · RAW WEBHOOK + SIDEWAY) ────────────────
+const MAX_SMART_WALLETS = 30;
+const SMART_WALLET_COOLDOWN_MS = 45 * 60 * 1000; // Round-robin fallback 45 phút/ví
+const SMART_WALLET_MAX_POLL_PER_CYCLE = 2; // Tối đa 2 ví/lượt khi fallback polling
+const SMART_POS_MAX_ITEMS = 400;
+const SIDEWAY_MIN_HOLD_RATIO = 0.5; // Giữ >= 50%
+const SIDEWAY_MIN_HOLD_MIN = 30; // Giữ tối thiểu 30 phút
+const SIDEWAY_MIN_WALLETS = 2; // >= 2 ví SM độc lập
+const SIDEWAY_EXIT_ALERT_COOLDOWN_MS = 2 * 3600000;
+const SIDEWAY_ALERT_COOLDOWN_MS = 4 * 3600000;
+const SMART_VERIFY_INTERVAL_MS = 10 * 60 * 1000; // Batch getMultipleAccounts 10p/lần (1 credit/50 pos)
+
+const WSOL_MINT = 'So11111111111111111111111111111111111111112';
+const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const USDT_MINT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
+const STABLE_MINTS = new Set([WSOL_MINT, USDC_MINT, USDT_MINT]);
+const SPL_TOKEN_PROGRAM_ADDR = address('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+const TOKEN_2022_PROGRAM_ADDR = address('TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb');
+const ATA_PROGRAM_ADDR = address('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
+const addrEncoder = getAddressEncoder();
+
+interface SmartWalletInternal extends SmartWalletEntry {
+  seenSigs: Set<string>;
+  lastCheckedMs: number;
+  sellCount: number;
+  transferOutCount: number;
+  webhookEventsToday: number;
+  webhookDayKey: string;
+  holdSamplesMin: number[];
+  avgHoldMin: number | null;
+}
+
+interface SmartWalletPositionInternal {
+  wallet: string;
+  mint: string;
+  symbol: string;
+  totalBought: number;
+  totalSold: number;
+  totalTransferredOut: number;
+  netHolding: number;
+  spentSol: number;
+  spentUsd: number;
+  firstBuyAt: number;
+  lastBuyAt: number;
+  lastSellAt: number | null;
+  lastTransferOutAt: number | null;
+  lastVerifiedAt: number | null;
+  lastVerifiedBalance: number | null;
+  verifiedOnChain: boolean;
+  holdRatio: number;
+  status: SmartPositionStatus;
+  sidewayAlertedAt: number | null;
+  exitAlertedAt: number | null;
+  updatedAtMs: number;
+}
+
+function posKeyOf(wallet: string, mint: string): string {
+  return `${wallet}:${mint}`;
+}
+
+function linkKeyOf(a: string, b: string): string {
+  return a < b ? `${a}|${b}` : `${b}|${a}`;
+}
+
+function rolloverWebhookDay() {
+  const today = utcDay();
+  if (state.smartWebhook.dayKey !== today) {
+    state.smartWebhook.dayKey = today;
+    state.smartWebhook.eventsToday = 0;
+  }
+  for (const w of state.smartWallets.values()) {
+    if (w.webhookDayKey !== today) {
+      w.webhookDayKey = today;
+      w.webhookEventsToday = 0;
+    }
+  }
+}
+
+function getHeliusApiKey(): string {
+  if (ENV_CFG.heliusApiKey) return ENV_CFG.heliusApiKey;
+  if (!ENV_CFG.rpc) return '';
+  try {
+    return new URL(ENV_CFG.rpc).searchParams.get('api-key') || '';
+  } catch {
+    return '';
+  }
+}
+
+function buildWebhookCallbackUrl(fallbackOrigin?: string): string | null {
+  if (ENV_CFG.publicAppUrl) return `${ENV_CFG.publicAppUrl}/api/webhooks/helius`;
+  if (!fallbackOrigin) return null;
+  try {
+    const u = new URL(fallbackOrigin);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    return `${u.origin}/api/webhooks/helius`;
+  } catch {
+    return null;
+  }
+}
+
+function knownSymbolForMint(mint: string): string {
+  return (
+    state.revivalSaved.get(mint)?.symbol ||
+    state.gapSaved.get(mint)?.symbol ||
+    state.latest.get(mint)?.symbol ||
+    state.discoverRolling.get(mint)?.item.symbol ||
+    state.captureStats.get(mint)?.symbol ||
+    mint.slice(0, 6)
+  );
+}
+
+function computePositionStatus(p: SmartWalletPositionInternal): SmartPositionStatus {
+  const ratio = p.totalBought > 0 ? Math.max(0, Math.min(1, p.netHolding / p.totalBought)) : 0;
+  p.holdRatio = ratio;
+  if (p.netHolding <= 0 || ratio < 0.15) return 'EXITED';
+  if (ratio < SIDEWAY_MIN_HOLD_RATIO) return 'DISTRIBUTING';
+  if (p.totalSold > 0 || p.totalTransferredOut > 0) return 'PARTIAL_HOLD';
+  return 'ACCUMULATING';
+}
+
+function spendLabelOf(p: SmartWalletPositionInternal): string | null {
+  if (p.spentSol >= 0.02) return `${Math.round(p.spentSol * 100) / 100} SOL`;
+  if (p.spentUsd >= 5) return `$${Math.round(p.spentUsd)}`;
+  return null;
+}
+
+// Union-Find to collapse linked sybil wallet pairs into 1 independent entity
+function countIndependentWallets(wallets: string[]): { independent: number; linkedFiltered: number } {
+  const uniq = [...new Set(wallets)];
+  if (uniq.length <= 1) return { independent: uniq.length, linkedFiltered: 0 };
+  const parent = new Map<string, string>();
+  for (const w of uniq) parent.set(w, w);
+  const find = (x: string): string => {
+    let cur = x;
+    while (parent.get(cur) !== cur) cur = parent.get(cur)!;
+    return cur;
+  };
+  const union = (a: string, b: string) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+  for (let i = 0; i < uniq.length; i++) {
+    for (let j = i + 1; j < uniq.length; j++) {
+      if (state.smartLinkedPairs.has(linkKeyOf(uniq[i], uniq[j]))) {
+        union(uniq[i], uniq[j]);
+      }
+    }
+  }
+  const roots = new Set(uniq.map((w) => find(w)));
+  return {
+    independent: roots.size,
+    linkedFiltered: Math.max(0, uniq.length - roots.size),
+  };
+}
+
+// Pure local ATA derivation (0 Helius credits, supports SPL Token & Token-2022 via @solana/kit)
+async function deriveAta(
+  owner: string,
+  mint: string,
+  tokenProgram: ReturnType<typeof address>
+): Promise<string | null> {
+  try {
+    const [ata] = await getProgramDerivedAddress({
+      programAddress: ATA_PROGRAM_ADDR,
+      seeds: [
+        addrEncoder.encode(address(owner)),
+        addrEncoder.encode(tokenProgram),
+        addrEncoder.encode(address(mint)),
+      ],
+    });
+    return String(ata);
+  } catch {
+    return null;
+  }
+}
+
+async function saveSmartConfigToSupabase() {
+  if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey) return;
+  const wallets = [...state.smartWallets.values()].map(
+    ({ seenSigs: _s, lastCheckedMs: _l, holdSamplesMin: _h, webhookDayKey: _d, ...rest }) => rest
+  );
+  const row = {
+    mint: 'smconfig:wallets',
+    symbol: 'SM_CONFIG',
+    pool: state.smartWebhook.webhookId ?? null,
+    status: 'SM_CONFIG',
+    score: wallets.length,
+    market: {
+      wallets,
+      linkedPairs: [...state.smartLinkedPairs].slice(0, 100),
+      webhookId: state.smartWebhook.webhookId,
+      webhookAddressCount: state.smartWebhook.webhookAddressCount,
+      lastSyncedAt: state.smartWebhook.lastSyncedAt,
+    },
+    reasons: [],
+    fails: [],
+    updated_at: new Date().toISOString(),
+  };
+  await sb('POST', 'wall_signals?on_conflict=mint', row, {
+    Prefer: 'resolution=merge-duplicates,return=minimal',
+  });
+}
+
+async function saveSmartPositionToSupabase(pos: SmartWalletPositionInternal) {
+  if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey) return;
+  const row = {
+    mint: `smpos:${pos.wallet}:${pos.mint}`,
+    symbol: pos.symbol,
+    pool: pos.wallet,
+    status: 'SM_POS',
+    score: Math.round(pos.holdRatio * 100),
+    market: pos,
+    reasons: [],
+    fails: [],
+    updated_at: new Date(pos.updatedAtMs).toISOString(),
+  };
+  await sb('POST', 'wall_signals?on_conflict=mint', row, {
+    Prefer: 'resolution=merge-duplicates,return=minimal',
+  });
+}
+
+function flushSmartPositionsToSupabase(now = Date.now()) {
+  if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey || state.smartPosSbDirty.size === 0) return;
+  let written = 0;
+  for (const key of [...state.smartPosSbDirty]) {
+    if (written >= 10) break;
+    const pos = state.smartPositions.get(key);
+    if (!pos) {
+      state.smartPosSbDirty.delete(key);
+      continue;
+    }
+    const prevAt = state.smartPosSbSyncedAt.get(key) || 0;
+    const urgent = pos.status === 'DISTRIBUTING' || pos.status === 'EXITED' || pos.sidewayAlertedAt != null;
+    if (!urgent && prevAt > 0 && now - prevAt < 20 * 60000) continue;
+
+    state.smartPosSbDirty.delete(key);
+    state.smartPosSbSyncedAt.set(key, now);
+    written++;
+    void saveSmartPositionToSupabase(pos).catch((e: unknown) => {
+      state.smartPosSbDirty.add(key);
+      log('saveSmartPosition lỗi:', (e as Error).message);
+    });
+  }
+}
+
+async function hydrateSmartWalletsFromSupabase() {
+  if (!ENV_CFG.sbUrl || !ENV_CFG.sbKey) return;
+  try {
+    const cfgRows = (await sb(
+      'GET',
+      'wall_signals?mint=eq.smconfig:wallets&limit=1'
+    )) as Array<Record<string, unknown>> | null;
+    const cfgMarket = cfgRows?.[0]?.market as
+      | {
+          wallets?: SmartWalletEntry[];
+          linkedPairs?: string[];
+          webhookId?: string | null;
+          webhookAddressCount?: number;
+          lastSyncedAt?: string | null;
+        }
+      | undefined;
+    if (cfgMarket && Array.isArray(cfgMarket.wallets)) {
+      const today = utcDay();
+      for (const w of cfgMarket.wallets.slice(0, MAX_SMART_WALLETS)) {
+        if (!w?.address || state.smartWallets.has(w.address)) continue;
+        try {
+          new PublicKey(w.address);
+        } catch {
+          continue;
+        }
+        state.smartWallets.set(w.address, {
+          address: w.address,
+          label: String(w.label || '').slice(0, 24) || `Ví ${state.smartWallets.size + 1}`,
+          addedAt: w.addedAt || new Date().toISOString(),
+          lastCheckedAt: w.lastCheckedAt ?? null,
+          lastError: null,
+          buyCount: Number(w.buyCount) || 0,
+          sellCount: Number(w.sellCount) || 0,
+          transferOutCount: Number(w.transferOutCount) || 0,
+          webhookEventsToday: 0,
+          webhookDayKey: today,
+          holdSamplesMin: [],
+          avgHoldMin: w.avgHoldMin != null ? Number(w.avgHoldMin) : null,
+          seenSigs: new Set<string>(),
+          lastCheckedMs: 0,
+        });
+      }
+      if (Array.isArray(cfgMarket.linkedPairs)) {
+        for (const p of cfgMarket.linkedPairs.slice(0, 100)) {
+          if (typeof p === 'string' && p.includes('|')) state.smartLinkedPairs.add(p);
+        }
+      }
+      if (cfgMarket.webhookId) state.smartWebhook.webhookId = String(cfgMarket.webhookId);
+      if (cfgMarket.webhookAddressCount) {
+        state.smartWebhook.webhookAddressCount = Number(cfgMarket.webhookAddressCount) || 0;
+      }
+      if (cfgMarket.lastSyncedAt) state.smartWebhook.lastSyncedAt = String(cfgMarket.lastSyncedAt);
+      if (state.smartWallets.size > 0) {
+        log(`hydrate: khôi phục ${state.smartWallets.size} ví SM từ Supabase`);
+      }
+    }
+
+    const posCutoff = new Date(Date.now() - SEVEN_DAY_RETENTION_MS).toISOString();
+    const posRows = (await sb(
+      'GET',
+      `wall_signals?status=eq.SM_POS&updated_at=gte.${encodeURIComponent(posCutoff)}&order=updated_at.desc&limit=${SMART_POS_MAX_ITEMS}`
+    )) as Array<Record<string, unknown>> | null;
+    if (Array.isArray(posRows)) {
+      let loadedPos = 0;
+      for (const row of posRows) {
+        const p = row.market as SmartWalletPositionInternal | undefined;
+        if (!p || !p.wallet || !p.mint || !state.smartWallets.has(p.wallet)) continue;
+        const key = posKeyOf(p.wallet, p.mint);
+        if (state.smartPositions.has(key)) continue;
+        const restored: SmartWalletPositionInternal = {
+          wallet: p.wallet,
+          mint: p.mint,
+          symbol: String(p.symbol || knownSymbolForMint(p.mint)),
+          totalBought: Number(p.totalBought) || 0,
+          totalSold: Number(p.totalSold) || 0,
+          totalTransferredOut: Number(p.totalTransferredOut) || 0,
+          netHolding: Number(p.netHolding) || 0,
+          spentSol: Number(p.spentSol) || 0,
+          spentUsd: Number(p.spentUsd) || 0,
+          firstBuyAt: Number(p.firstBuyAt) || Date.now(),
+          lastBuyAt: Number(p.lastBuyAt) || Date.now(),
+          lastSellAt: p.lastSellAt != null ? Number(p.lastSellAt) : null,
+          lastTransferOutAt: p.lastTransferOutAt != null ? Number(p.lastTransferOutAt) : null,
+          lastVerifiedAt: p.lastVerifiedAt != null ? Number(p.lastVerifiedAt) : null,
+          lastVerifiedBalance: p.lastVerifiedBalance != null ? Number(p.lastVerifiedBalance) : null,
+          verifiedOnChain: Boolean(p.verifiedOnChain),
+          holdRatio: Number(p.holdRatio) || 0,
+          status: p.status || 'ACCUMULATING',
+          sidewayAlertedAt: p.sidewayAlertedAt != null ? Number(p.sidewayAlertedAt) : null,
+          exitAlertedAt: p.exitAlertedAt != null ? Number(p.exitAlertedAt) : null,
+          updatedAtMs: Number(p.updatedAtMs) || Date.parse(String(row.updated_at || '')) || Date.now(),
+        };
+        restored.status = computePositionStatus(restored);
+        state.smartPositions.set(key, restored);
+        state.smartPosSbSyncedAt.set(key, restored.updatedAtMs);
+        loadedPos++;
+      }
+      if (loadedPos > 0) {
+        log(`hydrate: khôi phục ${loadedPos} vị thế SM (7 ngày) từ Supabase`);
+      }
+    }
+  } catch (e: unknown) {
+    log('hydrateSmartWallets lỗi:', (e as Error).message);
+  }
+}
 
 function groupSmartHitsByMint(): Map<string, SmartWalletHit[]> {
   const map = new Map<string, SmartWalletHit[]>();
   const cutoff = Date.now() - 6 * 3600000;
   for (const h of state.smartWalletHits) {
+    if ((h.action ?? 'BUY') !== 'BUY') continue;
     if ((Date.parse(h.at) || 0) < cutoff) continue;
     const arr = map.get(h.mint) || [];
     if (!arr.some((x) => x.wallet === h.wallet && x.signature === h.signature)) {
@@ -4125,11 +4527,43 @@ function groupSmartHitsByMint(): Map<string, SmartWalletHit[]> {
   return map;
 }
 
-export function getSmartWalletsPayload() {
+export function getSmartWalletsPayload(): {
+  wallets: SmartWalletEntry[];
+  hits: SmartWalletHit[];
+  lastScan: string | null;
+  sidewaySignals: SmartSidewaySignal[];
+  webhookStatus: SmartWebhookStatus;
+} {
+  rolloverWebhookDay();
+  const sidewayList = [...state.smartSidewaySignals.values()].sort((a, b) => {
+    const rank = (s: SmartSidewaySignal['status']) =>
+      s === 'CONFIRMED' ? 3 : s === 'WAITING_HOLD' ? 2 : s === 'EXIT_WARNING' ? 1 : 0;
+    return (
+      rank(b.status) - rank(a.status) ||
+      b.independentHolders - a.independentHolders ||
+      Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+    );
+  });
   return {
-    wallets: [...state.smartWallets.values()].map(({ seenSigs: _s, lastCheckedMs: _l, ...rest }) => rest),
-    hits: state.smartWalletHits.slice(0, 30),
+    wallets: [...state.smartWallets.values()].map(
+      ({ seenSigs: _s, lastCheckedMs: _l, holdSamplesMin: _h, webhookDayKey: _d, ...rest }) => rest
+    ),
+    hits: state.smartWalletHits.slice(0, 40),
     lastScan: state.smartWalletsLastScan,
+    sidewaySignals: sidewayList.slice(0, 40),
+    webhookStatus: {
+      secretSet: Boolean(ENV_CFG.heliusWebhookSecret),
+      apiKeySet: Boolean(getHeliusApiKey()),
+      callbackUrl: buildWebhookCallbackUrl(),
+      webhookId: state.smartWebhook.webhookId,
+      webhookAddressCount: state.smartWebhook.webhookAddressCount,
+      lastEventAt: state.smartWebhook.lastEventAt,
+      lastSyncedAt: state.smartWebhook.lastSyncedAt,
+      lastVerifyAt: state.smartWebhook.lastVerifyAt,
+      eventsToday: state.smartWebhook.eventsToday,
+      lastError: state.smartWebhook.lastError,
+      linkedPairsCount: state.smartLinkedPairs.size,
+    },
   };
 }
 
@@ -4138,30 +4572,63 @@ export function addSmartWallet(address: string, label?: string): SmartWalletEntr
   new PublicKey(cleanAddr); // throws on invalid base58 Solana address
   const existing = state.smartWallets.get(cleanAddr);
   if (existing) {
-    if (label && label.trim()) existing.label = label.trim().slice(0, 24);
-    const { seenSigs: _s, lastCheckedMs: _l, ...rest } = existing;
+    if (label && label.trim()) {
+      existing.label = label.trim().slice(0, 24);
+      void saveSmartConfigToSupabase().catch((e: unknown) =>
+        log('saveSmartConfig lỗi:', (e as Error).message)
+      );
+    }
+    const { seenSigs: _s, lastCheckedMs: _l, holdSamplesMin: _h, webhookDayKey: _d, ...rest } = existing;
     return rest;
   }
   if (state.smartWallets.size >= MAX_SMART_WALLETS) {
     throw new Error(`Tối đa ${MAX_SMART_WALLETS} ví theo dõi để giữ nhẹ quota Helius.`);
   }
-  const entry = {
+  const entry: SmartWalletInternal = {
     address: cleanAddr,
     label: (label || '').trim().slice(0, 24) || `Ví ${state.smartWallets.size + 1}`,
     addedAt: new Date().toISOString(),
-    lastCheckedAt: null as string | null,
-    lastError: null as string | null,
+    lastCheckedAt: null,
+    lastError: null,
     buyCount: 0,
+    sellCount: 0,
+    transferOutCount: 0,
+    webhookEventsToday: 0,
+    webhookDayKey: utcDay(),
+    holdSamplesMin: [],
+    avgHoldMin: null,
     seenSigs: new Set<string>(),
     lastCheckedMs: 0,
   };
   state.smartWallets.set(cleanAddr, entry);
-  const { seenSigs: _s, lastCheckedMs: _l, ...rest } = entry;
+  void saveSmartConfigToSupabase().catch((e: unknown) =>
+    log('saveSmartConfig lỗi:', (e as Error).message)
+  );
+  const { seenSigs: _s, lastCheckedMs: _l, holdSamplesMin: _h, webhookDayKey: _d, ...rest } = entry;
   return rest;
 }
 
 export function removeSmartWallet(address: string): boolean {
-  return state.smartWallets.delete(String(address || '').trim());
+  const clean = String(address || '').trim();
+  const ok = state.smartWallets.delete(clean);
+  if (ok) {
+    for (const [k, p] of state.smartPositions) {
+      if (p.wallet === clean) {
+        state.smartPositions.delete(k);
+        state.smartPosSbDirty.delete(k);
+        state.smartPosSbSyncedAt.delete(k);
+      }
+    }
+    for (const pair of [...state.smartLinkedPairs]) {
+      if (pair.startsWith(`${clean}|`) || pair.endsWith(`|${clean}`)) {
+        state.smartLinkedPairs.delete(pair);
+      }
+    }
+    void saveSmartConfigToSupabase().catch((e: unknown) =>
+      log('saveSmartConfig lỗi:', (e as Error).message)
+    );
+  }
+  return ok;
 }
 
 async function rpcJsonRaw(method: string, params: unknown[]) {
@@ -4177,23 +4644,845 @@ async function rpcJsonRaw(method: string, params: unknown[]) {
   return data.result;
 }
 
-export async function checkSmartWallets(force = false): Promise<{ checked: number; newBuys: number }> {
-  if (!conn || state.smartWallets.size === 0 || isBudgetExhausted()) {
-    return { checked: 0, newBuys: 0 };
+// Raw Solana tx shape shared by Helius raw webhook and RPC getTransaction
+interface RawSolanaTx {
+  blockTime?: number | null;
+  meta?: {
+    err?: unknown;
+    preBalances?: number[];
+    postBalances?: number[];
+    preTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } }>;
+    postTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } }>;
+    loadedAddresses?: { writable?: string[]; readonly?: string[] };
+  } | null;
+  transaction?: {
+    signatures?: string[];
+    message?: { accountKeys?: Array<string | { pubkey?: string }> };
+  };
+}
+
+function resolveAccountKeys(tx: RawSolanaTx): string[] {
+  const base = (tx.transaction?.message?.accountKeys || []).map((k) =>
+    typeof k === 'string' ? k : k.pubkey || ''
+  );
+  // Resolve Address Lookup Tables (ALT) for v0/v1 versioned transactions
+  const writable = tx.meta?.loadedAddresses?.writable || [];
+  const readonly = tx.meta?.loadedAddresses?.readonly || [];
+  return [...base, ...writable, ...readonly];
+}
+
+function pushSmartHit(hit: SmartWalletHit) {
+  if (
+    state.smartWalletHits.some(
+      (h) =>
+        h.signature === hit.signature &&
+        h.mint === hit.mint &&
+        h.wallet === hit.wallet &&
+        (h.action ?? 'BUY') === (hit.action ?? 'BUY')
+    )
+  ) {
+    return;
   }
-  if (!force && isThrottled()) return { checked: 0, newBuys: 0 };
+  state.smartWalletHits.unshift(hit);
+  if (state.smartWalletHits.length > 60) state.smartWalletHits.length = 60;
+}
+
+export function processRawTxForSmartWallets(
+  tx: RawSolanaTx,
+  signature: string,
+  source: 'webhook' | 'poll',
+  now = Date.now()
+): { buys: number; sells: number; transfersOut: number; touchedWallets: string[] } {
+  const out = { buys: 0, sells: 0, transfersOut: 0, touchedWallets: [] as string[] };
+  if (!tx?.meta || tx.meta.err || !signature) return out;
+
+  const keys = resolveAccountKeys(tx);
+  const trackedInTx = [...state.smartWallets.keys()].filter((addr) => keys.includes(addr));
+  const preB = tx.meta.preTokenBalances || [];
+  const postB = tx.meta.postTokenBalances || [];
+  const tokenOwners = new Set<string>();
+  for (const b of preB) if (b.owner && state.smartWallets.has(b.owner)) tokenOwners.add(b.owner);
+  for (const b of postB) if (b.owner && state.smartWallets.has(b.owner)) tokenOwners.add(b.owner);
+
+  const involved = [...new Set([...trackedInTx, ...tokenOwners])];
+  if (!involved.length) return out;
+  out.touchedWallets = involved;
+
+  const txMs = (tx.blockTime || Math.floor(now / 1000)) * 1000;
+  const atIso = new Date(txMs).toISOString();
+
+  // Detect direct peer-to-peer transfers between two tracked wallets (sybil filter)
+  if (involved.length >= 2) {
+    const netSolByWallet = new Map<string, number>();
+    const tokenDeltaByWallet = new Map<string, Map<string, number>>();
+    for (const addr of involved) {
+      const idx = keys.indexOf(addr);
+      if (idx >= 0 && tx.meta.preBalances && tx.meta.postBalances) {
+        netSolByWallet.set(addr, tx.meta.postBalances[idx] - tx.meta.preBalances[idx]);
+      }
+      const m = new Map<string, number>();
+      for (const b of preB) if (b.owner === addr && b.mint) m.set(b.mint, (m.get(b.mint) || 0) - Number(b.uiTokenAmount?.uiAmount || 0));
+      for (const b of postB) if (b.owner === addr && b.mint) m.set(b.mint, (m.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
+      tokenDeltaByWallet.set(addr, m);
+    }
+    for (let i = 0; i < involved.length; i++) {
+      for (let j = i + 1; j < involved.length; j++) {
+        const a = involved[i];
+        const b = involved[j];
+        const solA = netSolByWallet.get(a) || 0;
+        const solB = netSolByWallet.get(b) || 0;
+        const solOpposite = (solA < -5_000_000 && solB > 5_000_000) || (solB < -5_000_000 && solA > 5_000_000);
+        let tokOpposite = false;
+        const mA = tokenDeltaByWallet.get(a);
+        const mB = tokenDeltaByWallet.get(b);
+        if (mA && mB) {
+          for (const [mint, dA] of mA) {
+            const dB = mB.get(mint) || 0;
+            if ((dA < 0 && dB > 0) || (dA > 0 && dB < 0)) {
+              tokOpposite = true;
+              break;
+            }
+          }
+        }
+        if (solOpposite || tokOpposite) {
+          const pk = linkKeyOf(a, b);
+          if (!state.smartLinkedPairs.has(pk)) {
+            state.smartLinkedPairs.add(pk);
+            log(`phát hiện 2 ví SM chuyển trực tiếp qua lại: ${a.slice(0, 6)} ↔ ${b.slice(0, 6)}`);
+            void saveSmartConfigToSupabase().catch(() => {});
+          }
+        }
+      }
+    }
+  }
+
+  for (const addr of involved) {
+    const w = state.smartWallets.get(addr);
+    if (!w) continue;
+    if (source === 'webhook') {
+      rolloverWebhookDay();
+      w.webhookEventsToday += 1;
+      state.smartWebhook.eventsToday += 1;
+      state.smartWebhook.lastEventAt = new Date(now).toISOString();
+    }
+    w.lastCheckedAt = new Date(now).toISOString();
+    w.seenSigs.add(signature);
+    while (w.seenSigs.size > 60) {
+      const first = w.seenSigs.values().next().value;
+      if (!first) break;
+      w.seenSigs.delete(first);
+    }
+
+    const preT = new Map<string, number>();
+    const postT = new Map<string, number>();
+    for (const b of preB) {
+      if (b.owner === addr && b.mint) {
+        preT.set(b.mint, (preT.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
+      }
+    }
+    for (const b of postB) {
+      if (b.owner === addr && b.mint) {
+        postT.set(b.mint, (postT.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
+      }
+    }
+
+    const idx = keys.indexOf(addr);
+    const solDelta =
+      idx >= 0 && tx.meta.preBalances && tx.meta.postBalances
+        ? (tx.meta.postBalances[idx] - tx.meta.preBalances[idx]) / 1e9
+        : 0;
+    const wsolDelta = (postT.get(WSOL_MINT) || 0) - (preT.get(WSOL_MINT) || 0);
+    const totalSolDelta = solDelta + wsolDelta;
+    const usdcDelta = (postT.get(USDC_MINT) || 0) - (preT.get(USDC_MINT) || 0);
+    const usdtDelta = (postT.get(USDT_MINT) || 0) - (preT.get(USDT_MINT) || 0);
+
+    const solSpentAmt = totalSolDelta < -0.02 ? Math.round(Math.abs(totalSolDelta) * 1000) / 1000 : null;
+    const usdcSpentAmt = usdcDelta <= -5 ? Math.round(Math.abs(usdcDelta) * 100) / 100 : null;
+    const usdtSpentAmt = usdtDelta <= -5 ? Math.round(Math.abs(usdtDelta) * 100) / 100 : null;
+    const isRealBuy = solSpentAmt != null || usdcSpentAmt != null || usdtSpentAmt != null;
+
+    const solGotAmt = totalSolDelta > 0.01 ? Math.round(totalSolDelta * 1000) / 1000 : null;
+    const stableGotAmt = usdcDelta >= 2 ? usdcDelta : usdtDelta >= 2 ? usdtDelta : 0;
+    const isRealSell = solGotAmt != null || stableGotAmt >= 2;
+
+    const spendLabel =
+      solSpentAmt != null
+        ? `${solSpentAmt} SOL`
+        : usdcSpentAmt != null
+          ? `${usdcSpentAmt} USDC`
+          : usdtSpentAmt != null
+            ? `${usdtSpentAmt} USDT`
+            : null;
+    const recvLabel =
+      solGotAmt != null
+        ? `+${solGotAmt} SOL`
+        : usdcDelta >= 2
+          ? `+$${Math.round(usdcDelta)} USDC`
+          : usdtDelta >= 2
+            ? `+$${Math.round(usdtDelta)} USDT`
+            : null;
+
+    for (const mint of new Set([...preT.keys(), ...postT.keys()])) {
+      if (STABLE_MINTS.has(mint)) continue;
+      const preAmt = preT.get(mint) || 0;
+      const postAmt = postT.get(mint) || 0;
+      const delta = postAmt - preAmt;
+      if (Math.abs(delta) < 1e-6) continue;
+
+      const pKey = posKeyOf(addr, mint);
+      const symbol = knownSymbolForMint(mint);
+
+      if (delta > 0 && isRealBuy) {
+        let pos = state.smartPositions.get(pKey);
+        if (!pos) {
+          pos = {
+            wallet: addr,
+            mint,
+            symbol,
+            totalBought: delta,
+            totalSold: 0,
+            totalTransferredOut: 0,
+            netHolding: Math.max(postAmt, delta),
+            spentSol: solSpentAmt ?? 0,
+            spentUsd: (usdcSpentAmt ?? 0) + (usdtSpentAmt ?? 0),
+            firstBuyAt: txMs,
+            lastBuyAt: txMs,
+            lastSellAt: null,
+            lastTransferOutAt: null,
+            lastVerifiedAt: now,
+            lastVerifiedBalance: postAmt,
+            verifiedOnChain: true,
+            holdRatio: 1,
+            status: 'ACCUMULATING',
+            sidewayAlertedAt: null,
+            exitAlertedAt: null,
+            updatedAtMs: now,
+          };
+          state.smartPositions.set(pKey, pos);
+        } else {
+          if (pos.status === 'EXITED') {
+            // Fresh re-entry cycle
+            pos.totalBought = delta;
+            pos.totalSold = 0;
+            pos.totalTransferredOut = 0;
+            pos.spentSol = solSpentAmt ?? 0;
+            pos.spentUsd = (usdcSpentAmt ?? 0) + (usdtSpentAmt ?? 0);
+            pos.firstBuyAt = txMs;
+            pos.sidewayAlertedAt = null;
+            pos.exitAlertedAt = null;
+          } else {
+            pos.totalBought += delta;
+            pos.spentSol += solSpentAmt ?? 0;
+            pos.spentUsd += (usdcSpentAmt ?? 0) + (usdtSpentAmt ?? 0);
+          }
+          pos.symbol = symbol;
+          pos.netHolding = postAmt;
+          pos.lastBuyAt = Math.max(pos.lastBuyAt, txMs);
+          pos.lastVerifiedAt = now;
+          pos.lastVerifiedBalance = postAmt;
+          pos.verifiedOnChain = true;
+          pos.updatedAtMs = now;
+        }
+        pos.status = computePositionStatus(pos);
+        state.smartPosSbDirty.add(pKey);
+
+        pushSmartHit({
+          wallet: addr,
+          label: w.label,
+          mint,
+          symbol,
+          action: 'BUY',
+          tokenDelta: Math.round(delta * 100) / 100,
+          solSpent: solSpentAmt,
+          spendLabel,
+          signature,
+          at: atIso,
+        });
+        w.buyCount += 1;
+        out.buys += 1;
+      } else if (delta < 0) {
+        const outAmt = Math.abs(delta);
+        const action: SmartWalletAction = isRealSell ? 'SELL' : 'TRANSFER_OUT';
+        const pos = state.smartPositions.get(pKey);
+        if (pos) {
+          pos.symbol = symbol;
+          if (action === 'SELL') {
+            pos.totalSold += outAmt;
+            pos.lastSellAt = txMs;
+            const holdMin = Math.max(0, Math.round((txMs - pos.firstBuyAt) / 60000));
+            w.holdSamplesMin.push(holdMin);
+            if (w.holdSamplesMin.length > 20) w.holdSamplesMin.shift();
+            w.avgHoldMin = Math.round(
+              w.holdSamplesMin.reduce((a, b) => a + b, 0) / w.holdSamplesMin.length
+            );
+          } else {
+            pos.totalTransferredOut += outAmt;
+            pos.lastTransferOutAt = txMs;
+          }
+          pos.netHolding = postAmt;
+          pos.lastVerifiedAt = now;
+          pos.lastVerifiedBalance = postAmt;
+          pos.verifiedOnChain = true;
+          pos.updatedAtMs = now;
+          pos.status = computePositionStatus(pos);
+          state.smartPosSbDirty.add(pKey);
+
+          // Alert immediately if a previously alerted sideway SM wallet starts dumping
+          if (
+            pos.sidewayAlertedAt &&
+            !pos.exitAlertedAt &&
+            (pos.status === 'DISTRIBUTING' || pos.status === 'EXITED')
+          ) {
+            pos.exitAlertedAt = now;
+            void notifySmartExit(pos, w.label, action);
+          }
+        }
+        if (pos || action === 'SELL') {
+          pushSmartHit({
+            wallet: addr,
+            label: w.label,
+            mint,
+            symbol,
+            action,
+            tokenDelta: Math.round(delta * 100) / 100,
+            solSpent: null,
+            spendLabel: recvLabel,
+            signature,
+            at: atIso,
+          });
+          if (action === 'SELL') {
+            w.sellCount += 1;
+            out.sells += 1;
+          } else {
+            w.transferOutCount += 1;
+            out.transfersOut += 1;
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function ingestHeliusRawWebhook(payload: unknown): {
+  received: number;
+  processed: number;
+  buys: number;
+  sells: number;
+  transfersOut: number;
+} {
+  const list = Array.isArray(payload) ? payload : payload ? [payload] : [];
+  const res = { received: list.length, processed: 0, buys: 0, sells: 0, transfersOut: 0 };
+  const now = Date.now();
+  for (const item of list) {
+    const tx = item as RawSolanaTx;
+    const sig = String(tx?.transaction?.signatures?.[0] || '').trim();
+    if (!sig || state.smartWebhook.processedSigs.has(sig)) continue;
+    state.smartWebhook.processedSigs.add(sig);
+    while (state.smartWebhook.processedSigs.size > 1500) {
+      const first = state.smartWebhook.processedSigs.values().next().value;
+      if (!first) break;
+      state.smartWebhook.processedSigs.delete(first);
+    }
+    const r = processRawTxForSmartWallets(tx, sig, 'webhook', now);
+    res.processed++;
+    res.buys += r.buys;
+    res.sells += r.sells;
+    res.transfersOut += r.transfersOut;
+  }
+  if (res.buys > 0 || res.sells > 0 || res.transfersOut > 0) {
+    flushSmartPositionsToSupabase(now);
+    void evaluateSidewaySignals({ verifyOnChain: false });
+  }
+  return res;
+}
+
+export async function syncHeliusRawWebhook(fallbackOrigin?: string): Promise<{
+  webhookId: string;
+  callbackUrl: string;
+  addressCount: number;
+}> {
+  const apiKey = getHeliusApiKey();
+  if (!apiKey) throw new Error('Chưa cấu hình HELIUS_API_KEY hoặc api-key trong HELIUS_RPC_URL.');
+  if (!ENV_CFG.heliusWebhookSecret) {
+    throw new Error('Chưa cấu hình HELIUS_WEBHOOK_SECRET trên server (bắt buộc để bảo mật webhook).');
+  }
+  const callbackUrl = buildWebhookCallbackUrl(fallbackOrigin);
+  if (!callbackUrl || !callbackUrl.startsWith('https://')) {
+    throw new Error('Cần PUBLIC_APP_URL (https://...) hoặc truy cập qua domain HTTPS để đăng ký webhook Helius.');
+  }
+  const addresses = [...state.smartWallets.keys()].slice(0, MAX_SMART_WALLETS);
+  if (addresses.length === 0) {
+    throw new Error('Hãy thêm ít nhất 1 ví SM trước khi đồng bộ webhook.');
+  }
+
+  const body = {
+    webhookURL: callbackUrl,
+    transactionTypes: ['Any'],
+    accountAddresses: addresses,
+    webhookType: 'raw',
+    authHeader: ENV_CFG.heliusWebhookSecret,
+  };
+
+  let targetId = state.smartWebhook.webhookId;
+  let resp: Response;
+  if (targetId) {
+    resp = await fetch(
+      `https://api.helius.xyz/v0/webhooks/${encodeURIComponent(targetId)}?api-key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+    if (resp.status === 404) {
+      targetId = null;
+    }
+  }
+  if (!targetId) {
+    resp = await fetch(
+      `https://api.helius.xyz/v0/webhooks?api-key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+  }
+  // Account for Helius webhook management API flat cost (100 credits)
+  rolloverCredits();
+  state.credits.today += 100;
+  state.credits.month += 100;
+
+  if (!resp!.ok) {
+    const txt = await resp!.text().catch(() => '');
+    const msg = `Helius webhook HTTP ${resp!.status}: ${txt.slice(0, 140)}`;
+    state.smartWebhook.lastError = msg;
+    throw new Error(msg);
+  }
+  const data = (await resp!.json()) as { webhookID?: string; id?: string };
+  const id = String(data.webhookID || data.id || targetId || '');
+  state.smartWebhook.webhookId = id || null;
+  state.smartWebhook.webhookAddressCount = addresses.length;
+  state.smartWebhook.lastSyncedAt = new Date().toISOString();
+  state.smartWebhook.lastError = null;
+  await saveSmartConfigToSupabase().catch((e: unknown) =>
+    log('saveSmartConfig lỗi:', (e as Error).message)
+  );
+  return { webhookId: id, callbackUrl, addressCount: addresses.length };
+}
+
+// Batched ATA balance verification via getMultipleAccounts (1 credit per 100 ATAs = 50 positions!)
+export async function batchVerifySmartPositions(
+  positions: SmartWalletPositionInternal[]
+): Promise<{ checked: number; droppedBelow50: number }> {
+  const result = { checked: 0, droppedBelow50: 0 };
+  if (!conn || positions.length === 0 || isBudgetExhausted()) return result;
 
   const now = Date.now();
+  const chunkSize = 50; // 50 positions * 2 token programs (SPL + Token-2022) = 100 accounts = 1 credit
+  for (let i = 0; i < positions.length; i += chunkSize) {
+    const chunk = positions.slice(i, i + chunkSize);
+    const ataList: string[] = [];
+    const mapping: Array<{ posIdx: number; splIdx: number; t22Idx: number }> = [];
+    for (let j = 0; j < chunk.length; j++) {
+      const p = chunk[j];
+      const [spl, t22] = await Promise.all([
+        deriveAta(p.wallet, p.mint, SPL_TOKEN_PROGRAM_ADDR),
+        deriveAta(p.wallet, p.mint, TOKEN_2022_PROGRAM_ADDR),
+      ]);
+      const splIdx = spl ? ataList.push(spl) - 1 : -1;
+      const t22Idx = t22 ? ataList.push(t22) - 1 : -1;
+      mapping.push({ posIdx: j, splIdx, t22Idx });
+    }
+    if (ataList.length === 0) continue;
+
+    try {
+      const resp = (await rpcJsonRaw('getMultipleAccounts', [
+        ataList,
+        { encoding: 'jsonParsed', commitment: 'confirmed' },
+      ])) as {
+        value?: Array<{
+          data?: { parsed?: { info?: { tokenAmount?: { uiAmount?: number | null } } } };
+        } | null>;
+      };
+      const values = resp?.value || [];
+      for (const m of mapping) {
+        const p = chunk[m.posIdx];
+        const splBal =
+          m.splIdx >= 0
+            ? Number(values[m.splIdx]?.data?.parsed?.info?.tokenAmount?.uiAmount || 0)
+            : 0;
+        const t22Bal =
+          m.t22Idx >= 0
+            ? Number(values[m.t22Idx]?.data?.parsed?.info?.tokenAmount?.uiAmount || 0)
+            : 0;
+        const liveBal = splBal + t22Bal;
+        const prevStatus = p.status;
+        p.netHolding = liveBal;
+        p.lastVerifiedBalance = liveBal;
+        p.lastVerifiedAt = now;
+        p.verifiedOnChain = true;
+        p.updatedAtMs = now;
+        p.status = computePositionStatus(p);
+        state.smartPosSbDirty.add(posKeyOf(p.wallet, p.mint));
+        result.checked++;
+
+        if (
+          prevStatus !== 'DISTRIBUTING' &&
+          prevStatus !== 'EXITED' &&
+          (p.status === 'DISTRIBUTING' || p.status === 'EXITED')
+        ) {
+          result.droppedBelow50++;
+          if (p.sidewayAlertedAt && !p.exitAlertedAt) {
+            p.exitAlertedAt = now;
+            const label = state.smartWallets.get(p.wallet)?.label || p.wallet.slice(0, 6);
+            void notifySmartExit(p, label, 'SELL');
+          }
+        }
+      }
+    } catch (e: unknown) {
+      log('batchVerifySmartPositions lỗi:', (e as Error).message);
+    }
+  }
+  state.smartWebhook.lastVerifyAt = new Date(now).toISOString();
+  flushSmartPositionsToSupabase(now);
+  return result;
+}
+
+function getMarketSnapshotForMint(mint: string): {
+  priceUsd: number;
+  mc: number;
+  liqUsd: number;
+  chg5m: number;
+  chg1h: number;
+  rangeWidthPct: number | null;
+  symbol: string | null;
+} | null {
+  const rev = state.revivalSaved.get(mint);
+  if (rev && rev.liqUsd > 0) {
+    return {
+      priceUsd: rev.priceUsd,
+      mc: rev.mc,
+      liqUsd: rev.liqUsd,
+      chg5m: rev.chg5m,
+      chg1h: rev.chg1h,
+      rangeWidthPct: rev.rangeWidthPct ?? null,
+      symbol: rev.symbol,
+    };
+  }
+  const disc = state.discoverRolling.get(mint)?.item;
+  if (disc && disc.liqUsd > 0) {
+    return {
+      priceUsd: 0,
+      mc: disc.mc,
+      liqUsd: disc.liqUsd,
+      chg5m: disc.chg5m,
+      chg1h: 0,
+      rangeWidthPct: null,
+      symbol: disc.symbol,
+    };
+  }
+  const sig = state.latest.get(mint) || state.gapSaved.get(mint);
+  if (sig?.market && sig.market.liqUsd > 0) {
+    return {
+      priceUsd: sig.market.priceUsd,
+      mc: sig.market.mc,
+      liqUsd: sig.market.liqUsd,
+      chg5m: sig.market.chg5m,
+      chg1h: sig.market.chg1h,
+      rangeWidthPct: null,
+      symbol: sig.symbol,
+    };
+  }
+  const cached = state.dexTokenCache.get(mint)?.pools?.[0];
+  if (cached && cached.liqUsd > 0) {
+    return {
+      priceUsd: cached.priceUsd,
+      mc: cached.mc,
+      liqUsd: cached.liqUsd,
+      chg5m: cached.chg.m5,
+      chg1h: cached.chg.h1,
+      rangeWidthPct: null,
+      symbol: cached.name ? cached.name.split('/')[0]?.trim() || null : null,
+    };
+  }
+  return null;
+}
+
+async function notifySmartExit(
+  pos: SmartWalletPositionInternal,
+  walletLabel: string,
+  action: SmartWalletAction
+) {
+  const now = Date.now();
+  const last = state.smartSidewayExitAlertedAt.get(posKeyOf(pos.wallet, pos.mint)) || 0;
+  if (now - last < SIDEWAY_EXIT_ALERT_COOLDOWN_MS) return;
+  state.smartSidewayExitAlertedAt.set(posKeyOf(pos.wallet, pos.mint), now);
+  const pctLeft = Math.round(pos.holdRatio * 100);
+  const verb = action === 'TRANSFER_OUT' ? 'chuyển token ra ngoài' : 'bán xả';
+  await tg(
+    `⚠️ <b>SM ĐANG THOÁT HÀNG: $${pos.symbol}</b>\nVí: <b>${walletLabel}</b> vừa ${verb}\nTỷ lệ còn giữ: <b>${pctLeft}%</b> (dưới mốc 50%)\nCA: <code>${pos.mint}</code>`
+  );
+}
+
+export function evaluateSidewayPure(
+  mint: string,
+  positions: SmartWalletPositionInternal[],
+  market: {
+    priceUsd: number;
+    mc: number;
+    liqUsd: number;
+    chg5m: number;
+    chg1h: number;
+    rangeWidthPct: number | null;
+    symbol: string | null;
+  } | null,
+  now = Date.now()
+): SmartSidewaySignal | null {
+  if (!positions.length) return null;
+  const activePositions = positions.filter((p) => now - p.lastBuyAt <= SEVEN_DAY_RETENTION_MS);
+  if (!activePositions.length) return null;
+
+  const exitedCount = activePositions.filter(
+    (p) => p.status === 'DISTRIBUTING' || p.status === 'EXITED'
+  ).length;
+  const holdingPositions = activePositions.filter(
+    (p) => p.holdRatio >= SIDEWAY_MIN_HOLD_RATIO && p.status !== 'DISTRIBUTING' && p.status !== 'EXITED'
+  );
+  if (holdingPositions.length === 0) {
+    if (activePositions.some((p) => p.sidewayAlertedAt)) {
+      const holders = activePositions.map((p) => toHolderView(p, now));
+      return {
+        mint,
+        symbol: market?.symbol || activePositions[0].symbol,
+        status: 'EXIT_WARNING',
+        independentHolders: 0,
+        totalHolders: activePositions.length,
+        linkedFilteredCount: 0,
+        exitedHolders: exitedCount,
+        minHoldRatioPct: 0,
+        minHoldMinutes: 0,
+        priceUsd: market?.priceUsd ?? 0,
+        mc: market?.mc ?? 0,
+        liqUsd: market?.liqUsd ?? 0,
+        chg5m: market?.chg5m ?? 0,
+        chg1h: market?.chg1h ?? 0,
+        rangeWidthPct: market?.rangeWidthPct ?? null,
+        isPriceSideway: false,
+        reason: 'Các ví SM đã xả/chuyển dưới ngưỡng giữ 50%.',
+        holders,
+        alertedAt: activePositions.find((p) => p.sidewayAlertedAt)?.sidewayAlertedAt
+          ? new Date(activePositions.find((p) => p.sidewayAlertedAt)!.sidewayAlertedAt!).toISOString()
+          : null,
+        updatedAt: new Date(now).toISOString(),
+      };
+    }
+    return null;
+  }
+
+  const maturePositions = holdingPositions.filter(
+    (p) => now - p.firstBuyAt >= SIDEWAY_MIN_HOLD_MIN * 60000
+  );
+  const { independent: indHolding, linkedFiltered } = countIndependentWallets(
+    holdingPositions.map((p) => p.wallet)
+  );
+  if (indHolding < SIDEWAY_MIN_WALLETS && !activePositions.some((p) => p.sidewayAlertedAt)) {
+    return null;
+  }
+
+  const { independent: indMature } = countIndependentWallets(maturePositions.map((p) => p.wallet));
+
+  const liqOk = !market || market.liqUsd >= 5000;
+  const notDumping = !market || (market.chg5m > -8 && market.chg1h > -20);
+  const notVerticalPump = !market || (market.chg5m < 25 && market.chg1h < 60);
+  const tightRange =
+    !market ||
+    (market.rangeWidthPct != null ? market.rangeWidthPct <= 22 : Math.abs(market.chg1h) <= 30);
+  const isPriceSideway = Boolean(liqOk && notDumping && notVerticalPump && tightRange);
+
+  const holders = activePositions
+    .map((p) => toHolderView(p, now))
+    .sort((a, b) => b.holdRatioPct - a.holdRatioPct || b.holdMinutes - a.holdMinutes);
+  const qualifyingForStats = maturePositions.length > 0 ? maturePositions : holdingPositions;
+  const minHoldRatioPct = Math.round(
+    Math.min(...qualifyingForStats.map((p) => p.holdRatio)) * 100
+  );
+  const minHoldMinutes = Math.round(
+    Math.min(...qualifyingForStats.map((p) => Math.max(0, (now - p.firstBuyAt) / 60000)))
+  );
+
+  let status: SmartSidewaySignal['status'] = 'WAITING_HOLD';
+  let reason = '';
+  const hadAlert = activePositions.some((p) => p.sidewayAlertedAt);
+  if (hadAlert && indHolding < SIDEWAY_MIN_WALLETS) {
+    status = 'EXIT_WARNING';
+    reason = `Chỉ còn ${indHolding} ví giữ ≥50% (${exitedCount} ví đã xả/chuyển).`;
+  } else if (indMature >= SIDEWAY_MIN_WALLETS && isPriceSideway) {
+    status = 'CONFIRMED';
+    reason = `${indMature} ví SM độc lập giữ ≥${minHoldRatioPct}% trên ${minHoldMinutes}p · nền giá sideway`;
+  } else if (indMature >= SIDEWAY_MIN_WALLETS && !isPriceSideway) {
+    status = 'INVALIDATED';
+    reason = `${indMature} ví đang giữ nhưng giá ngoài biên độ sideway (5p ${market ? market.chg5m.toFixed(1) : '?'}% · 1h ${market ? market.chg1h.toFixed(1) : '?'}%).`;
+  } else {
+    status = 'WAITING_HOLD';
+    reason = `Đang chờ đủ 30p giữ hàng (${indMature}/${SIDEWAY_MIN_WALLETS} ví đủ tuổi · ${indHolding} ví giữ ≥50%).`;
+  }
+
+  return {
+    mint,
+    symbol: market?.symbol || activePositions[0].symbol,
+    status,
+    independentHolders: indHolding,
+    totalHolders: activePositions.length,
+    linkedFilteredCount: linkedFiltered,
+    exitedHolders: exitedCount,
+    minHoldRatioPct,
+    minHoldMinutes,
+    priceUsd: market?.priceUsd ?? 0,
+    mc: market?.mc ?? 0,
+    liqUsd: market?.liqUsd ?? 0,
+    chg5m: market?.chg5m ?? 0,
+    chg1h: market?.chg1h ?? 0,
+    rangeWidthPct: market?.rangeWidthPct ?? null,
+    isPriceSideway,
+    reason,
+    holders,
+    alertedAt: hadAlert
+      ? new Date(activePositions.find((p) => p.sidewayAlertedAt)!.sidewayAlertedAt!).toISOString()
+      : null,
+    updatedAt: new Date(now).toISOString(),
+  };
+}
+
+function toHolderView(p: SmartWalletPositionInternal, now: number): SmartSidewayHolder {
+  return {
+    wallet: p.wallet,
+    label: state.smartWallets.get(p.wallet)?.label || p.wallet.slice(0, 6),
+    holdRatioPct: Math.round(p.holdRatio * 100),
+    holdMinutes: Math.max(0, Math.round((now - p.firstBuyAt) / 60000)),
+    totalBought: Math.round(p.totalBought * 100) / 100,
+    netHolding: Math.round(p.netHolding * 100) / 100,
+    spentLabel: spendLabelOf(p),
+    status: p.status,
+    verifiedOnChain: p.verifiedOnChain,
+    lastVerifiedAt: p.lastVerifiedAt ? new Date(p.lastVerifiedAt).toISOString() : null,
+  };
+}
+
+export async function evaluateSidewaySignals(opts: { verifyOnChain?: boolean } = {}) {
+  const now = Date.now();
+  const byMint = new Map<string, SmartWalletPositionInternal[]>();
+  for (const p of state.smartPositions.values()) {
+    if (now - p.lastBuyAt > SEVEN_DAY_RETENTION_MS) continue;
+    const arr = byMint.get(p.mint) || [];
+    arr.push(p);
+    byMint.set(p.mint, arr);
+  }
+
+  // Optional batch ATA verification (1 credit per 50 positions!)
+  if (opts.verifyOnChain) {
+    const candidatesToVerify: SmartWalletPositionInternal[] = [];
+    for (const positions of byMint.values()) {
+      if (positions.length >= SIDEWAY_MIN_WALLETS || positions.some((p) => p.sidewayAlertedAt)) {
+        candidatesToVerify.push(...positions);
+      }
+    }
+    if (candidatesToVerify.length > 0) {
+      await batchVerifySmartPositions(candidatesToVerify);
+    }
+  }
+
+  const nextSignals = new Map<string, SmartSidewaySignal>();
+  for (const [mint, positions] of byMint) {
+    const market = getMarketSnapshotForMint(mint);
+    const sig = evaluateSidewayPure(mint, positions, market, now);
+    if (!sig) continue;
+
+    // Last-mile on-chain verification RIGHT BEFORE firing a new Telegram alert
+    if (sig.status === 'CONFIRMED') {
+      const lastAlert = state.smartSidewayAlertedAt.get(mint) || 0;
+      const needsAlert = now - lastAlert >= SIDEWAY_ALERT_COOLDOWN_MS;
+      if (needsAlert && conn && !isBudgetExhausted()) {
+        await batchVerifySmartPositions(positions);
+        const rechecked = evaluateSidewayPure(mint, positions, market, Date.now());
+        if (!rechecked || rechecked.status !== 'CONFIRMED') {
+          if (rechecked) nextSignals.set(mint, rechecked);
+          continue;
+        }
+        state.smartSidewayAlertedAt.set(mint, Date.now());
+        for (const p of positions) {
+          if (p.holdRatio >= SIDEWAY_MIN_HOLD_RATIO) {
+            p.sidewayAlertedAt = Date.now();
+            state.smartPosSbDirty.add(posKeyOf(p.wallet, p.mint));
+          }
+        }
+        rechecked.alertedAt = new Date().toISOString();
+        nextSignals.set(mint, rechecked);
+        const holderLines = rechecked.holders
+          .filter((h) => h.holdRatioPct >= 50)
+          .slice(0, 5)
+          .map((h) => `• ${h.label}: giữ <b>${h.holdRatioPct}%</b> (${h.holdMinutes}p)`)
+          .join('\n');
+        await tg(
+          `🎯 <b>SIDEWAY TÍCH LUỸ SM: $${rechecked.symbol}</b>\n${rechecked.independentHolders} ví SM độc lập giữ ≥ 50% (≥ 30p)\n${holderLines}\nMC: $${Math.round(rechecked.mc).toLocaleString()} · LP: $${Math.round(rechecked.liqUsd).toLocaleString()}\n5p: ${rechecked.chg5m.toFixed(1)}% · 1h: ${rechecked.chg1h.toFixed(1)}%\nCA: <code>${mint}</code>`
+        );
+        continue;
+      }
+    }
+    nextSignals.set(mint, sig);
+  }
+  state.smartSidewaySignals = nextSignals;
+  flushSmartPositionsToSupabase(now);
+}
+
+export async function verifyAllSmartPositionsNow(): Promise<{
+  checked: number;
+  droppedBelow50: number;
+  confirmedSideway: number;
+}> {
+  const openPos = [...state.smartPositions.values()].filter(
+    (p) => Date.now() - p.lastBuyAt <= SEVEN_DAY_RETENTION_MS
+  );
+  const v = await batchVerifySmartPositions(openPos);
+  await evaluateSidewaySignals({ verifyOnChain: false });
+  const confirmed = [...state.smartSidewaySignals.values()].filter(
+    (s) => s.status === 'CONFIRMED'
+  ).length;
+  return { ...v, confirmedSideway: confirmed };
+}
+
+export async function checkSmartWallets(
+  force = false
+): Promise<{ checked: number; newBuys: number; newSells: number; skippedReason?: string }> {
+  if (!conn || state.smartWallets.size === 0) {
+    return { checked: 0, newBuys: 0, newSells: 0, skippedReason: 'Chưa có ví hoặc thiếu Helius RPC' };
+  }
+  if (isBudgetExhausted()) {
+    return { checked: 0, newBuys: 0, newSells: 0, skippedReason: 'Đã chạm hạn mức credit Helius ngày' };
+  }
+  if (!force && isThrottled()) {
+    return { checked: 0, newBuys: 0, newSells: 0, skippedReason: 'Quota ngày >70%, tạm nhường quét chính' };
+  }
+
+  const now = Date.now();
+  // Round-robin: pick oldest-checked wallets (max 2 per background cycle to stay ultra-light on credits)
+  const ordered = [...state.smartWallets.values()]
+    .filter((w) => force || now - w.lastCheckedMs >= SMART_WALLET_COOLDOWN_MS)
+    .sort((a, b) => a.lastCheckedMs - b.lastCheckedMs);
+  const targets = force ? ordered.slice(0, 6) : ordered.slice(0, SMART_WALLET_MAX_POLL_PER_CYCLE);
+
   let checked = 0;
   let newBuys = 0;
-  const WSOL = 'So11111111111111111111111111111111111111112';
+  let newSells = 0;
 
-  for (const w of state.smartWallets.values()) {
-    if (!force && now - w.lastCheckedMs < SMART_WALLET_COOLDOWN_MS) continue;
+  for (const w of targets) {
     w.lastCheckedMs = now;
     checked++;
     try {
-      const sigs = (await rpcJsonRaw('getSignaturesForAddress', [w.address, { limit: 6 }])) as Array<{
+      const sigs = (await rpcJsonRaw('getSignaturesForAddress', [w.address, { limit: 5 }])) as Array<{
         signature: string;
         err: unknown;
         blockTime?: number;
@@ -4204,127 +5493,41 @@ export async function checkSmartWallets(force = false): Promise<{ checked: numbe
       if (!Array.isArray(sigs) || !sigs.length) continue;
 
       const freshSigs = sigs.filter((s) => !s.err && s.signature && !w.seenSigs.has(s.signature));
-      // Đánh dấu lỗi ngay đối với tx thất bại on-chain; tx hợp lệ chỉ lưu seenSigs SAU khi getTransaction thành công
       for (const s of sigs) {
         if (s.err && s.signature) w.seenSigs.add(s.signature);
       }
-      // Lần đầu thêm ví: chỉ lấy 1 giao dịch mới nhất làm mốc, tránh spam đọc tx cũ
-      const toParse = isFirstSeed ? freshSigs.slice(0, 1) : freshSigs.slice(0, 2);
+      // Keep polling ultra-light: parse at most 1 newest tx per wallet per cycle
+      const toParse = freshSigs.slice(0, 1);
       if (isFirstSeed) {
         for (const s of freshSigs.slice(1)) {
           if (s.signature) w.seenSigs.add(s.signature);
         }
       }
 
-      const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-      const USDT_MINT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
-      let lastTxErr: string | null = null;
-
       for (const s of toParse) {
         try {
           const tx = (await rpcJsonRaw('getTransaction', [
             s.signature,
             { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1 },
-          ])) as {
-            blockTime?: number;
-            meta?: {
-              preBalances?: number[];
-              postBalances?: number[];
-              preTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number } }>;
-              postTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number } }>;
-            };
-            transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
-          } | null;
+          ])) as RawSolanaTx | null;
           if (!tx?.meta) {
             w.seenSigs.add(s.signature);
             continue;
           }
-
-          const preT = new Map<string, number>();
-          const postT = new Map<string, number>();
-          for (const b of tx.meta.preTokenBalances || []) {
-            if (b.owner === w.address && b.mint) {
-              preT.set(b.mint, (preT.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
-            }
-          }
-          for (const b of tx.meta.postTokenBalances || []) {
-            if (b.owner === w.address && b.mint) {
-              postT.set(b.mint, (postT.get(b.mint) || 0) + Number(b.uiTokenAmount?.uiAmount || 0));
-            }
-          }
-          const keys = (tx.transaction?.message?.accountKeys || []).map((k) =>
-            typeof k === 'string' ? k : k.pubkey || ''
-          );
-          const idx = keys.indexOf(w.address);
-          const solDelta =
-            idx >= 0 && tx.meta.preBalances && tx.meta.postBalances
-              ? (tx.meta.postBalances[idx] - tx.meta.preBalances[idx]) / 1e9
-              : 0;
-          const wsolDelta = (postT.get(WSOL) || 0) - (preT.get(WSOL) || 0);
-          const totalSolDelta = solDelta + wsolDelta;
-          const usdcDelta = (postT.get(USDC_MINT) || 0) - (preT.get(USDC_MINT) || 0);
-          const usdtDelta = (postT.get(USDT_MINT) || 0) - (preT.get(USDT_MINT) || 0);
-
-          const solSpentAmt = totalSolDelta < -0.02 ? Math.round(Math.abs(totalSolDelta) * 1000) / 1000 : null;
-          const usdcSpentAmt = usdcDelta <= -5 ? Math.round(Math.abs(usdcDelta) * 100) / 100 : null;
-          const usdtSpentAmt = usdtDelta <= -5 ? Math.round(Math.abs(usdtDelta) * 100) / 100 : null;
-          const isRealBuy = solSpentAmt != null || usdcSpentAmt != null || usdtSpentAmt != null;
-          const spendLabel =
-            solSpentAmt != null
-              ? `${solSpentAmt} SOL`
-              : usdcSpentAmt != null
-                ? `${usdcSpentAmt} USDC`
-                : usdtSpentAmt != null
-                  ? `${usdtSpentAmt} USDT`
-                  : null;
-
-          // Chỉ ghi nhận khi ví thực chi SOL/USDC/USDT để loại bỏ airdrop & spam token rác
-          if (isRealBuy) {
-            for (const mint of new Set([...preT.keys(), ...postT.keys()])) {
-              if (STABLE_MINTS.has(mint)) continue;
-              const d = (postT.get(mint) || 0) - (preT.get(mint) || 0);
-              if (d <= 0) continue;
-              if (state.smartWalletHits.some((h) => h.signature === s.signature && h.mint === mint)) continue;
-
-              const knownSymbol =
-                state.revivalSaved.get(mint)?.symbol ||
-                state.gapSaved.get(mint)?.symbol ||
-                state.latest.get(mint)?.symbol ||
-                mint.slice(0, 6);
-              const atIso = new Date((s.blockTime || Math.floor(now / 1000)) * 1000).toISOString();
-              state.smartWalletHits.unshift({
-                wallet: w.address,
-                label: w.label,
-                mint,
-                symbol: knownSymbol,
-                tokenDelta: Math.round(d * 100) / 100,
-                solSpent: solSpentAmt,
-                spendLabel,
-                signature: s.signature,
-                at: atIso,
-              });
-              w.buyCount += 1;
-              newBuys += 1;
-            }
-          }
-          w.seenSigs.add(s.signature);
+          const r = processRawTxForSmartWallets(tx, s.signature, 'poll', now);
+          newBuys += r.buys;
+          newSells += r.sells + r.transfersOut;
         } catch (txErr: unknown) {
-          lastTxErr = (txErr as Error).message;
+          w.lastError = (txErr as Error).message;
         }
       }
-      while (w.seenSigs.size > 60) {
-        const first = w.seenSigs.values().next().value;
-        if (!first) break;
-        w.seenSigs.delete(first);
-      }
-      w.lastError = lastTxErr;
     } catch (e: unknown) {
       w.lastError = (e as Error).message;
     }
   }
-  state.smartWalletHits = state.smartWalletHits.slice(0, 40);
   if (checked > 0) state.smartWalletsLastScan = new Date(now).toISOString();
-  return { checked, newBuys };
+  await evaluateSidewaySignals({ verifyOnChain: false });
+  return { checked, newBuys, newSells };
 }
 
 async function loop(fn: () => Promise<unknown>, getEverySec: () => number, name: string) {
@@ -4347,7 +5550,7 @@ async function loop(fn: () => Promise<unknown>, getEverySec: () => number, name:
 export async function startBackgroundBotwall() {
   try {
     log(
-      `Meteora Wall Radar khởi động · Helius ${conn ? 'bật' : 'chưa cấu hình'} · Supabase ${ENV_CFG.sbUrl && ENV_CFG.sbKey ? 'bật' : 'chưa cấu hình'} · Telegram ${ENV_CFG.tgToken ? 'bật' : 'tắt'}`
+      `Meteora Wall Radar khởi động · Helius ${conn ? 'bật' : 'chưa cấu hình'} · Supabase ${ENV_CFG.sbUrl && ENV_CFG.sbKey ? 'bật' : 'chưa cấu hình'} · Telegram ${ENV_CFG.tgToken ? 'bật' : 'tắt'} · Webhook SM ${ENV_CFG.heliusWebhookSecret ? 'sẵn sàng' : 'chưa đặt secret'}`
     );
     await hydrateFromSupabase();
     if (!conn) {
@@ -4368,14 +5571,33 @@ export async function startBackgroundBotwall() {
         ),
       15000
     );
+    // Sideway ATA batch verification every 10 min (1 credit per 50 open positions)
     setTimeout(
       () =>
         loop(
-          () => checkSmartWallets(false),
-          () => (isThrottled() ? 600 : 300),
+          () => evaluateSidewaySignals({ verifyOnChain: true }),
+          () => Math.round(SMART_VERIFY_INTERVAL_MS / 1000),
+          'sideway-verify'
+        ),
+      35000
+    );
+    // Light round-robin fallback polling (skip if webhook received traffic in last 30m)
+    setTimeout(
+      () =>
+        loop(
+          () => {
+            const lastEvt = state.smartWebhook.lastEventAt
+              ? Date.parse(state.smartWebhook.lastEventAt)
+              : 0;
+            if (lastEvt > 0 && Date.now() - lastEvt < 30 * 60000) {
+              return evaluateSidewaySignals({ verifyOnChain: false });
+            }
+            return checkSmartWallets(false);
+          },
+          () => (isThrottled() ? 900 : 300),
           'smart-wallets'
         ),
-      45000
+      60000
     );
   } catch (e: unknown) {
     state.lastError = (e as Error).message;

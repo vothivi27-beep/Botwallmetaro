@@ -14,11 +14,14 @@ import {
   getOverviewPayload,
   getSignalsPayload,
   getSmartWalletsPayload,
+  ingestHeliusRawWebhook,
   removeSmartWallet,
   scanCycle,
   setScannerPaused,
   startBackgroundBotwall,
+  syncHeliusRawWebhook,
   updateRuntimeConfig,
+  verifyAllSmartPositionsNow,
 } from './server/botwall.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -80,6 +83,30 @@ async function createApp() {
   const app = express();
   const httpServer = http.createServer(app);
   app.set('trust proxy', true);
+  // Helius raw webhook endpoint (mounted BEFORE 64kb global parser; protected by shared secret)
+  app.post('/api/webhooks/helius', express.json({ limit: '1mb' }), (req, res) => {
+    if (!ENV_CFG.heliusWebhookSecret) {
+      res.status(503).json({ ok: false, error: 'Chưa cấu hình HELIUS_WEBHOOK_SECRET.' });
+      return;
+    }
+    const authHeader =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    const candidate = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : authHeader;
+    if (
+      !candidate ||
+      !crypto.timingSafeEqual(sha256(candidate), sha256(ENV_CFG.heliusWebhookSecret))
+    ) {
+      res.status(401).json({ ok: false, error: 'Invalid webhook secret.' });
+      return;
+    }
+    try {
+      const result = ingestHeliusRawWebhook(req.body);
+      res.json({ ok: true, ...result });
+    } catch (e: unknown) {
+      res.status(400).json({ ok: false, error: (e as Error).message });
+    }
+  });
+
   app.use(express.json({ limit: '64kb' }));
 
   // Keep /health compatible with Render Health Check & Cloudflare Worker cron
@@ -212,6 +239,26 @@ async function createApp() {
   app.post('/api/smart-wallets/check', requireAuth, async (_req, res) => {
     try {
       const result = await checkSmartWallets(true);
+      res.json({ ok: true, ...result, ...getSmartWalletsPayload() });
+    } catch (e: unknown) {
+      res.status(400).json({ error: (e as Error).message });
+    }
+  });
+
+  app.post('/api/smart-wallets/verify', requireAuth, async (_req, res) => {
+    try {
+      const result = await verifyAllSmartPositionsNow();
+      res.json({ ok: true, ...result, ...getSmartWalletsPayload() });
+    } catch (e: unknown) {
+      res.status(400).json({ error: (e as Error).message });
+    }
+  });
+
+  app.post('/api/smart-wallets/webhook/sync', requireAuth, async (req, res) => {
+    try {
+      const host = req.get('host');
+      const fallbackOrigin = host ? `${req.protocol}://${host}` : undefined;
+      const result = await syncHeliusRawWebhook(fallbackOrigin);
       res.json({ ok: true, ...result, ...getSmartWalletsPayload() });
     } catch (e: unknown) {
       res.status(400).json({ error: (e as Error).message });

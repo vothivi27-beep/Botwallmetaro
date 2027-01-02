@@ -249,6 +249,10 @@ export interface CaptureStatsPayload {
 export type RevivalStage = 'BASE' | 'EARLY' | 'MOMENTUM' | 'EXTENDED' | 'DUMPING';
 export type BotVolumeLevel = 'ORGANIC' | 'MIXED' | 'BOT_LIKELY';
 
+export type SmartWalletAction = 'BUY' | 'SELL' | 'TRANSFER_OUT';
+export type SmartPositionStatus = 'ACCUMULATING' | 'PARTIAL_HOLD' | 'DISTRIBUTING' | 'EXITED';
+export type SidewaySignalStatus = 'CONFIRMED' | 'WAITING_HOLD' | 'EXIT_WARNING' | 'INVALIDATED';
+
 export interface SmartWalletEntry {
   address: string;
   label: string;
@@ -256,6 +260,10 @@ export interface SmartWalletEntry {
   lastCheckedAt: string | null;
   lastError?: string | null;
   buyCount: number;
+  sellCount?: number;
+  transferOutCount?: number;
+  webhookEventsToday?: number;
+  avgHoldMin?: number | null;
 }
 
 export interface SmartWalletHit {
@@ -263,11 +271,62 @@ export interface SmartWalletHit {
   label: string;
   mint: string;
   symbol: string;
+  action?: SmartWalletAction;
   tokenDelta: number;
   solSpent: number | null;
   spendLabel?: string | null;
   signature: string;
   at: string;
+}
+
+export interface SmartSidewayHolder {
+  wallet: string;
+  label: string;
+  holdRatioPct: number;
+  holdMinutes: number;
+  totalBought: number;
+  netHolding: number;
+  spentLabel?: string | null;
+  status: SmartPositionStatus;
+  verifiedOnChain: boolean;
+  lastVerifiedAt: string | null;
+}
+
+export interface SmartSidewaySignal {
+  mint: string;
+  symbol: string;
+  status: SidewaySignalStatus;
+  independentHolders: number;
+  totalHolders: number;
+  linkedFilteredCount: number;
+  exitedHolders: number;
+  minHoldRatioPct: number;
+  minHoldMinutes: number;
+  priceUsd: number;
+  mc: number;
+  liqUsd: number;
+  chg5m: number;
+  chg1h: number;
+  rangeWidthPct: number | null;
+  isPriceSideway: boolean;
+  reason: string;
+  holders: SmartSidewayHolder[];
+  alertedAt: string | null;
+  updatedAt: string;
+}
+
+export interface SmartWebhookStatus {
+  secretSet: boolean;
+  apiKeySet: boolean;
+  callbackUrl: string | null;
+  webhookId: string | null;
+  webhookAddressCount: number;
+  lastEventAt: string | null;
+  lastSyncedAt: string | null;
+  lastVerifyAt: string | null;
+  eventsToday: number;
+  lastError: string | null;
+  linkedPairsCount: number;
 }
 
 export type PaperTradeSource = 'WALL_SIGNAL' | 'REVIVAL_EARLY';
@@ -390,5 +449,7 @@ export interface OverviewResponse {
   smartWallets?: SmartWalletEntry[];
   smartWalletHits?: SmartWalletHit[];
   smartWalletsLastScan?: string | null;
+  sidewaySignals?: SmartSidewaySignal[];
+  smartWebhookStatus?: SmartWebhookStatus;
   captureStats?: CaptureStatsPayload;
 }

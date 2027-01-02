@@ -32,7 +32,7 @@ function readSavedWallets(): SavedSmartWallet[] {
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter((x) => x && typeof x.address === 'string' && x.address.trim().length >= 32)
-      .slice(0, 5)
+      .slice(0, 30)
       .map((x) => ({
         address: String(x.address).trim(),
         label: typeof x.label === 'string' ? x.label.trim() : '',
@@ -44,7 +44,7 @@ function readSavedWallets(): SavedSmartWallet[] {
 
 function writeSavedWallets(list: SavedSmartWallet[]): void {
   try {
-    window.localStorage.setItem(SMART_WALLETS_STORAGE_KEY, JSON.stringify(list.slice(0, 5)));
+    window.localStorage.setItem(SMART_WALLETS_STORAGE_KEY, JSON.stringify(list.slice(0, 30)));
   } catch {
     // ignore storage quota errors
   }
@@ -269,14 +269,68 @@ export default function App() {
         error?: string;
         checked?: number;
         newBuys?: number;
+        newSells?: number;
         skippedReason?: string;
       };
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       if (data.skippedReason) {
         setBannerMessage(`Quét ví tạm bỏ qua: ${data.skippedReason}`);
       } else {
-        setBannerMessage(`Đã quét ${data.checked ?? 0} ví, phát hiện ${data.newBuys ?? 0} lệnh mua mới.`);
+        setBannerMessage(
+          `Đã quét ${data.checked ?? 0} ví: ${data.newBuys ?? 0} mua mới, ${data.newSells ?? 0} bán/chuyển.`
+        );
       }
+      await fetchOverview();
+    } catch (e: unknown) {
+      setBannerMessage((e as Error).message);
+    } finally {
+      setCheckingWallets(false);
+    }
+  };
+
+  const handleVerifyPositions = async () => {
+    setCheckingWallets(true);
+    setBannerMessage(null);
+    try {
+      const res = await fetch('/api/smart-wallets/verify', {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        checked?: number;
+        droppedBelow50?: number;
+        confirmedSideway?: number;
+      };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setBannerMessage(
+        `Đã xác minh on-chain ${data.checked ?? 0} vị thế (1 credit/50): ${data.droppedBelow50 ?? 0} vị thế tụt dưới 50%, ${data.confirmedSideway ?? 0} ca Sideway xác nhận.`
+      );
+      await fetchOverview();
+    } catch (e: unknown) {
+      setBannerMessage((e as Error).message);
+    } finally {
+      setCheckingWallets(false);
+    }
+  };
+
+  const handleSyncWebhook = async () => {
+    setCheckingWallets(true);
+    setBannerMessage(null);
+    try {
+      const res = await fetch('/api/smart-wallets/webhook/sync', {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        addressCount?: number;
+        webhookId?: string;
+      };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setBannerMessage(
+        `Đã đồng bộ Helius Raw Webhook cho ${data.addressCount ?? 0} ví (ID: ${data.webhookId || 'ok'}).`
+      );
       await fetchOverview();
     } catch (e: unknown) {
       setBannerMessage((e as Error).message);
@@ -600,12 +654,16 @@ export default function App() {
                 smartWallets={overview.smartWallets ?? []}
                 smartWalletHits={overview.smartWalletHits ?? []}
                 smartWalletsLastScan={overview.smartWalletsLastScan ?? null}
+                sidewaySignals={overview.sidewaySignals ?? []}
+                smartWebhookStatus={overview.smartWebhookStatus}
                 heliusReady={overview.integrations.heliusRpc}
                 locked={locked}
                 checkingWallets={checkingWallets}
                 onAddWallet={handleAddWallet}
                 onRemoveWallet={handleRemoveWallet}
                 onCheckWallets={handleCheckWallets}
+                onVerifyPositions={handleVerifyPositions}
+                onSyncWebhook={handleSyncWebhook}
                 onInspectMint={openInspectorForMint}
               />
             )}

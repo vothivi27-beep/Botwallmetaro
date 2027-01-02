@@ -3,8 +3,11 @@ import { ExternalLink, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type {
   PaperBucketStats,
   PaperSummary,
+  SidewaySignalStatus,
+  SmartSidewaySignal,
   SmartWalletEntry,
   SmartWalletHit,
+  SmartWebhookStatus,
   WallEventRecord,
   WatchItem,
 } from '../types/wall';
@@ -13,6 +16,7 @@ import {
   fmtPct,
   fmtPrice,
   fmtRelativeTime,
+  fmtUsd,
   paperStatusMeta,
   shortAddr,
   statusMeta,
@@ -25,13 +29,30 @@ interface WatcherTimelineProps {
   smartWallets?: SmartWalletEntry[];
   smartWalletHits?: SmartWalletHit[];
   smartWalletsLastScan?: string | null;
+  sidewaySignals?: SmartSidewaySignal[];
+  smartWebhookStatus?: SmartWebhookStatus;
   heliusReady?: boolean;
   locked?: boolean;
   checkingWallets?: boolean;
   onAddWallet?: (address: string, label?: string) => Promise<void>;
   onRemoveWallet?: (address: string) => Promise<void>;
   onCheckWallets?: () => Promise<void>;
+  onVerifyPositions?: () => Promise<void>;
+  onSyncWebhook?: () => Promise<void>;
   onInspectMint: (mint: string) => void;
+}
+
+function sidewayBadge(status: SidewaySignalStatus): { label: string; cls: string } {
+  if (status === 'CONFIRMED') {
+    return { label: 'Xác nhận Sideway', cls: 'text-emerald-300 border-emerald-500/50 bg-emerald-500/10' };
+  }
+  if (status === 'WAITING_HOLD') {
+    return { label: 'Chờ đủ 30p', cls: 'text-amber-300 border-amber-500/50 bg-amber-500/10' };
+  }
+  if (status === 'EXIT_WARNING') {
+    return { label: 'SM đang thoát', cls: 'text-rose-300 border-rose-500/50 bg-rose-500/10' };
+  }
+  return { label: 'Ngoài biên độ', cls: 'text-slate-300 border-slate-600 bg-slate-800/60' };
 }
 
 function fmtSignedOrDash(val: number | null | undefined, digits = 1): string {
@@ -80,12 +101,16 @@ export function WatcherTimeline({
   smartWallets = [],
   smartWalletHits = [],
   smartWalletsLastScan = null,
+  sidewaySignals = [],
+  smartWebhookStatus,
   heliusReady = false,
   locked = false,
   checkingWallets = false,
   onAddWallet,
   onRemoveWallet,
   onCheckWallets,
+  onVerifyPositions,
+  onSyncWebhook,
   onInspectMint,
 }: WatcherTimelineProps) {
   const [walletAddr, setWalletAddr] = useState('');
@@ -264,34 +289,166 @@ export function WatcherTimeline({
         )}
       </section>
 
-      {/* #4 Smart Wallet Watch (Confluence, max 5 wallets, RAM + browser localStorage) */}
+      {/* #4 Sideway Accumulation Signals (Smart Money cluster: >=2 independent wallets, hold >=50%, >=30m) */}
       <section className="border border-slate-800/80 bg-slate-900/60 rounded-lg overflow-hidden">
         <div className="p-3.5 sm:p-5 border-b border-slate-800/80 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
           <div>
             <h2 className="text-sm sm:text-base font-semibold text-slate-100">
-              Theo dõi ví thông minh (tối đa 5 ví)
+              Sideway tích luỹ (≥ 2 ví SM độc lập · giữ ≥ 50% · ≥ 30p)
             </h2>
             <p className="text-xs text-slate-400 mt-0.5 max-w-2xl">
-              Quét nhẹ 5 phút/lần khi còn quota Helius, đối chiếu các lệnh mua trong 6 giờ qua lên bảng Tín hiệu, Có Gap và Hồi sinh. Danh sách tự lưu ở trình duyệt (0 ghi Supabase).
-            </p>
-            <p className="text-[11px] text-amber-300/90 mt-1">
-              Lưu ý: Nên chọn ví đánh khung phút–giờ, không nên dùng ví scalper giữ 5–30 giây (bot sẽ vào sau khi lệnh đó đã đóng).
+              Lọc cả lệnh bán lẫn chuyển ví phụ, gộp các ví có chuyển tiền qua lại thành 1 cụm, và xác minh số dư on-chain qua <span className="font-mono text-slate-300">getMultipleAccounts</span> (1 credit/50 vị thế) ngay trước khi bắn Telegram.
             </p>
           </div>
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <span className="text-xs font-mono text-slate-400 tabular-nums whitespace-nowrap">
-              {smartWallets.length}/5 ví
+              {sidewaySignals.filter((s) => s.status === 'CONFIRMED').length} xác nhận / {sidewaySignals.length} theo dõi
+            </span>
+            {heliusReady && !locked && onVerifyPositions && (
+              <button
+                type="button"
+                disabled={checkingWallets}
+                onClick={() => void onVerifyPositions()}
+                className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-700 hover:border-emerald-500 text-slate-200 rounded-md disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingWallets ? 'animate-spin' : ''}`} />
+                <span>Check số dư (1 credit)</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="p-3.5 sm:p-5">
+          {sidewaySignals.length === 0 ? (
+            <div className="p-4 border border-dashed border-slate-800 rounded-md text-xs text-slate-500 text-center">
+              Chưa có token nào có ≥ 2 ví SM độc lập cùng giữ ≥ 50% lượng đã mua.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {sidewaySignals.map((sig) => {
+                const badge = sidewayBadge(sig.status);
+                return (
+                  <div
+                    key={sig.mint}
+                    className="p-3.5 rounded-md border border-slate-800/90 bg-slate-950/50 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-slate-100">${sig.symbol}</span>
+                          <span className={`text-[11px] font-mono px-1.5 py-0.5 rounded border ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-400">
+                            {sig.independentHolders} ví độc lập
+                            {sig.linkedFilteredCount > 0 ? ` (lọc ${sig.linkedFilteredCount} ví liên kết)` : ''}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-400 tabular-nums">
+                          {shortAddr(sig.mint)} · MC {sig.mc > 0 ? fmtUsd(sig.mc) : '—'} · LP {sig.liqUsd > 0 ? fmtUsd(sig.liqUsd) : '—'} · 5p {sig.chg5m.toFixed(1)}% · 1h {sig.chg1h.toFixed(1)}%
+                        </div>
+                        <div className="text-xs text-slate-300">{sig.reason}</div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <a
+                          href={debotUrl(sig.mint)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-xs font-mono text-emerald-400 hover:text-emerald-300 inline-flex items-center gap-1"
+                        >
+                          <span>debot</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => onInspectMint(sig.mint)}
+                          className="min-h-[32px] px-2.5 py-1 text-xs font-medium text-emerald-300 border border-emerald-500/40 hover:border-emerald-400 rounded-md whitespace-nowrap cursor-pointer"
+                        >
+                          Kiểm tra CA
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-slate-300 pt-1.5 border-t border-slate-800/70">
+                      {sig.holders.map((h) => {
+                        const cls =
+                          h.holdRatioPct >= 50
+                            ? 'text-emerald-300'
+                            : 'text-rose-400';
+                        return (
+                          <span key={h.wallet} className={cls}>
+                            {h.label}: giữ {h.holdRatioPct}% ({h.holdMinutes}p{h.spentLabel ? ` · ${h.spentLabel}` : ''})
+                            {h.verifiedOnChain ? ' ✓' : ''}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* #4 Smart Wallet Watch (30 ví · Helius Raw Webhook + Round-robin fallback + Supabase 7d) */}
+      <section className="border border-slate-800/80 bg-slate-900/60 rounded-lg overflow-hidden">
+        <div className="p-3.5 sm:p-5 border-b border-slate-800/80 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+          <div>
+            <h2 className="text-sm sm:text-base font-semibold text-slate-100">
+              Theo dõi ví thông minh (tối đa 30 ví)
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5 max-w-2xl">
+              Dùng 1 <span className="font-mono text-slate-300">raw</span> webhook Helius bắt đủ Mua/Bán/Chuyển ví phụ (tối ưu Pump.fun &amp; Meteora DLMM). Tự lưu 30 ví và vị thế 7 ngày trên Supabase (chạm 7 ngày tự xoá 3 ngày cũ nhất).
+            </p>
+            {smartWebhookStatus && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-400">
+                <span className={smartWebhookStatus.secretSet ? 'text-emerald-400' : 'text-amber-300'}>
+                  Secret: {smartWebhookStatus.secretSet ? 'Đã bật' : 'Chưa đặt HELIUS_WEBHOOK_SECRET'}
+                </span>
+                <span>
+                  Webhook: {smartWebhookStatus.webhookId ? `${smartWebhookStatus.webhookAddressCount} ví` : 'Chưa đồng bộ'}
+                </span>
+                <span>Sự kiện hôm nay: {smartWebhookStatus.eventsToday}</span>
+                {smartWebhookStatus.lastEventAt && (
+                  <span>Gần nhất: {fmtRelativeTime(smartWebhookStatus.lastEventAt)}</span>
+                )}
+                {smartWebhookStatus.linkedPairsCount > 0 && (
+                  <span className="text-amber-300">
+                    Cặp ví liên kết: {smartWebhookStatus.linkedPairsCount}
+                  </span>
+                )}
+              </div>
+            )}
+            {smartWebhookStatus?.lastError && (
+              <p className="text-[11px] text-rose-400 mt-1 break-words">{smartWebhookStatus.lastError}</p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span className="text-xs font-mono text-slate-400 tabular-nums whitespace-nowrap">
+              {smartWallets.length}/30 ví
               {smartWalletsLastScan ? ` · ${fmtRelativeTime(smartWalletsLastScan)}` : ''}
             </span>
+            {heliusReady && !locked && onSyncWebhook && smartWallets.length > 0 && (
+              <button
+                type="button"
+                disabled={checkingWallets}
+                onClick={() => void onSyncWebhook()}
+                title="Cập nhật danh sách 30 ví lên Helius Raw Webhook (tốn 100 credits/lần gọi)"
+                className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-emerald-700/80 hover:bg-emerald-600 text-white rounded-md disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <span>Đồng bộ Webhook (100cr)</span>
+              </button>
+            )}
             {heliusReady && !locked && onCheckWallets && smartWallets.length > 0 && (
               <button
                 type="button"
                 disabled={checkingWallets}
                 onClick={() => void onCheckWallets()}
-                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-700 hover:border-emerald-500 text-slate-200 rounded-md disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-700 hover:border-emerald-500 text-slate-200 rounded-md disabled:opacity-50 whitespace-nowrap cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${checkingWallets ? 'animate-spin' : ''}`} />
-                <span>{checkingWallets ? 'Đang quét...' : 'Quét ví ngay'}</span>
+                <span>{checkingWallets ? 'Đang quét...' : 'Quét bù'}</span>
               </button>
             )}
           </div>
@@ -305,7 +462,7 @@ export function WatcherTimeline({
                 value={walletAddr}
                 onChange={(e) => setWalletAddr(e.target.value)}
                 placeholder="Dán địa chỉ ví Solana (32–44 ký tự)..."
-                disabled={walletBusy || smartWallets.length >= 5}
+                disabled={walletBusy || smartWallets.length >= 30}
                 className="flex-1 px-3 py-2 text-base sm:text-xs font-mono bg-slate-950 border border-slate-800 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 disabled:opacity-50"
               />
               <input
@@ -313,12 +470,12 @@ export function WatcherTimeline({
                 value={walletLabel}
                 onChange={(e) => setWalletLabel(e.target.value)}
                 placeholder="Nhãn (tuỳ chọn, vd: Cá voi A)"
-                disabled={walletBusy || smartWallets.length >= 5}
+                disabled={walletBusy || smartWallets.length >= 30}
                 className="sm:w-52 px-3 py-2 text-base sm:text-xs bg-slate-950 border border-slate-800 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 disabled:opacity-50"
               />
               <button
                 type="submit"
-                disabled={walletBusy || smartWallets.length >= 5}
+                disabled={walletBusy || smartWallets.length >= 30}
                 className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md whitespace-nowrap cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -335,21 +492,37 @@ export function WatcherTimeline({
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <div className="lg:col-span-5 space-y-2">
-              <div className="text-xs font-medium text-slate-300">Danh sách ví đang theo dõi</div>
+              <div className="text-xs font-medium text-slate-300">
+                Danh sách ví đang theo dõi ({smartWallets.length}/30)
+              </div>
               {smartWallets.length === 0 ? (
                 <div className="p-4 border border-dashed border-slate-800 rounded-md text-xs text-slate-500 text-center">
-                  Chưa thêm ví nào. Khi thêm, server sẽ kiểm tra 6 giao dịch gần nhất mỗi 5 phút.
+                  Chưa thêm ví nào. Nên thêm các ví gom hàng swing (không thêm ví bot chạy dày để tiết kiệm quota webhook).
                 </div>
               ) : (
-                <div className="divide-y divide-slate-800/70 border border-slate-800/80 rounded-md bg-slate-950/40">
+                <div className="divide-y divide-slate-800/70 border border-slate-800/80 rounded-md bg-slate-950/40 max-h-[320px] overflow-y-auto">
                   {smartWallets.map((w) => (
                     <div key={w.address} className="p-3 flex items-start justify-between gap-2 text-xs">
                       <div className="min-w-0">
-                        <div className="font-semibold text-slate-100 truncate">{w.label}</div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-slate-100 truncate">{w.label}</span>
+                          {(w.webhookEventsToday ?? 0) > 0 && (
+                            <span
+                              className={`text-[10px] font-mono ${
+                                (w.webhookEventsToday ?? 0) > 200 ? 'text-amber-300' : 'text-slate-400'
+                              }`}
+                            >
+                              {w.webhookEventsToday} evt/ngày
+                            </span>
+                          )}
+                        </div>
                         <div className="font-mono text-slate-400 mt-0.5">{shortAddr(w.address)}</div>
                         <div className="text-[11px] font-mono text-slate-500 mt-0.5">
-                          {w.buyCount} lệnh mua ·{' '}
-                          {w.lastCheckedAt ? `Quét ${fmtRelativeTime(w.lastCheckedAt)}` : 'Chờ quét'}
+                          {w.buyCount} mua · {w.sellCount ?? 0} bán · {w.transferOutCount ?? 0} chuyển
+                          {w.avgHoldMin != null ? ` · giữ TB ${w.avgHoldMin}p` : ''}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-600 mt-0.5">
+                          {w.lastCheckedAt ? `Cập nhật ${fmtRelativeTime(w.lastCheckedAt)}` : 'Chờ sự kiện'}
                         </div>
                         {w.lastError && (
                           <div className="text-[11px] text-rose-400 mt-0.5 break-words">{w.lastError}</div>
@@ -373,57 +546,68 @@ export function WatcherTimeline({
 
             <div className="lg:col-span-7 space-y-2">
               <div className="text-xs font-medium text-slate-300">
-                Lệnh mua phát hiện gần đây ({smartWalletHits.length})
+                Giao dịch SM gần đây ({smartWalletHits.length})
               </div>
               {smartWalletHits.length === 0 ? (
                 <div className="p-4 border border-dashed border-slate-800 rounded-md text-xs text-slate-500 text-center">
                   {heliusReady
-                    ? 'Chưa ghi nhận lệnh mua token mới từ các ví theo dõi.'
-                    : 'Cần cấu hình HELIUS_RPC_URL trên server để quét giao dịch ví.'}
+                    ? 'Chưa ghi nhận giao dịch mua/bán/chuyển từ các ví theo dõi.'
+                    : 'Cần cấu hình HELIUS_RPC_URL trên server để theo dõi giao dịch ví.'}
                 </div>
               ) : (
-                <div className="divide-y divide-slate-800/70 border border-slate-800/80 rounded-md bg-slate-950/40 max-h-[260px] overflow-y-auto">
-                  {smartWalletHits.map((h) => (
-                    <div
-                      key={`${h.signature}-${h.mint}`}
-                      className="p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs hover:bg-slate-800/30"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <span className="font-mono text-emerald-300 font-medium">{h.label}</span>
-                          <span className="text-slate-500">vừa mua</span>
-                          <span className="font-semibold text-slate-100">${h.symbol}</span>
-                          {(h.spendLabel || h.solSpent != null) && (
-                            <span className="font-mono text-slate-300">
-                              ({h.spendLabel || `${h.solSpent!.toFixed(2)} SOL`})
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-2 text-[11px] font-mono text-slate-500">
-                          <span>{shortAddr(h.mint)}</span>
-                          <span>·</span>
-                          <span>{fmtRelativeTime(h.at)}</span>
-                          <span>·</span>
-                          <a
-                            href={debotUrl(h.mint)}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
-                          >
-                            <span>debot.ai</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => onInspectMint(h.mint)}
-                        className="min-h-[32px] px-2.5 py-1 text-xs font-medium text-emerald-300 border border-emerald-500/40 hover:border-emerald-400 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                <div className="divide-y divide-slate-800/70 border border-slate-800/80 rounded-md bg-slate-950/40 max-h-[320px] overflow-y-auto">
+                  {smartWalletHits.map((h) => {
+                    const action = h.action ?? 'BUY';
+                    const verb =
+                      action === 'SELL' ? 'bán' : action === 'TRANSFER_OUT' ? 'chuyển ví' : 'mua';
+                    const actionCls =
+                      action === 'SELL'
+                        ? 'text-rose-300'
+                        : action === 'TRANSFER_OUT'
+                          ? 'text-amber-300'
+                          : 'text-emerald-300';
+                    return (
+                      <div
+                        key={`${h.signature}-${h.mint}-${h.wallet}-${action}`}
+                        className="p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs hover:bg-slate-800/30"
                       >
-                        Phân tích CA
-                      </button>
-                    </div>
-                  ))}
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className={`font-mono font-medium ${actionCls}`}>{h.label}</span>
+                            <span className="text-slate-500">{verb}</span>
+                            <span className="font-semibold text-slate-100">${h.symbol}</span>
+                            {(h.spendLabel || h.solSpent != null) && (
+                              <span className="font-mono text-slate-300">
+                                ({h.spendLabel || `${h.solSpent!.toFixed(2)} SOL`})
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-2 text-[11px] font-mono text-slate-500">
+                            <span>{shortAddr(h.mint)}</span>
+                            <span>·</span>
+                            <span>{fmtRelativeTime(h.at)}</span>
+                            <span>·</span>
+                            <a
+                              href={debotUrl(h.mint)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                            >
+                              <span>debot.ai</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onInspectMint(h.mint)}
+                          className="min-h-[32px] px-2.5 py-1 text-xs font-medium text-emerald-300 border border-emerald-500/40 hover:border-emerald-400 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Phân tích CA
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
